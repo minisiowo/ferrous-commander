@@ -142,9 +142,9 @@ pub fn forget_cut() {
 pub fn drag(paths: &[PathBuf], look: &DragLook) -> Result<bool, String> {
     let _ole = Ole::new()?;
     let object = data(paths)?;
-    // Without an image of its own the Shell drags a bare cursor, and the user loses
-    // sight of what they are carrying. A drag still works if the image cannot be made.
-    drag_image::attach(&object, paths, look);
+    // The Shell drags a bare cursor, and its own drag images fade out away from the
+    // pointer. A card of our own beside the pointer keeps the dragged files in sight.
+    let _card = drag_card::Follower::show(paths, look);
     let mut effect = 0;
     let hr = unsafe { SHDoDragDrop(ptr::null_mut(), object.0, ptr::null_mut(), 1 | 2 | 4, &mut effect) };
     checked(hr)?;
@@ -203,7 +203,8 @@ pub(crate) fn text() -> String {
 }
 pub fn left_button_down() -> bool { unsafe { GetAsyncKeyState(1) < 0 } }
 
-/// Colours of the image that follows the pointer outside the window, as RGB.
+/// Colours of the card that follows the pointer outside the window, as RGB.
+#[derive(Clone)]
 pub struct DragLook { pub background: [u8; 3], pub text: [u8; 3], pub weak: [u8; 3], pub accent: [u8; 3] }
 
 /// What the image says: the first item's name, and how many more come with it.
@@ -217,26 +218,13 @@ fn drag_caption(paths: &[PathBuf]) -> (String, Option<String>) {
     (first, more)
 }
 
-/// The Shell's drag image: the first item's icon and name in a small card. Through
-/// IDragSourceHelper2, so destinations such as Explorer may add "Move to Documents".
-mod drag_image {
-    use super::{c_void, ptr, Data, DragLook, Guid, OsStrExt, PathBuf};
+/// A card beside the pointer while the Shell carries files out of the window: the first
+/// item's icon and name, as the label inside the window shows them. It is a layered,
+/// click-through window of its own, so drop targets beneath it still see the pointer.
+mod drag_card {
+    use super::{c_void, ptr, DragLook, OsStrExt, PathBuf};
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
-    const CLSID_DRAG_DROP_HELPER: Guid = Guid(0x4657278a, 0x411b, 0x11d2, [0x83, 0x9a, 0x00, 0xc0, 0x4f, 0xd9, 0x18, 0xd0]);
-    const IID_DRAG_SOURCE_HELPER2: Guid = Guid(0x83e07d0d, 0x0c5f, 0x4163, [0xbf, 0x1a, 0x60, 0xb2, 0x74, 0x05, 0x1e, 0x40]);
-    const DSH_ALLOWDROPDESCRIPTIONTEXT: u32 = 1;
-
-    type Helper = *mut *const HelperVtable;
-    #[repr(C)]
-    struct HelperVtable {
-        query: usize, add_ref: usize,
-        release: unsafe extern "system" fn(Helper) -> u32,
-        from_bitmap: unsafe extern "system" fn(Helper, *const ShDragImage, super::Obj) -> i32,
-        from_window: usize,
-        set_flags: unsafe extern "system" fn(Helper, u32) -> i32,
-    }
-    #[repr(C)]
-    struct ShDragImage { size: [i32; 2], offset: [i32; 2], bitmap: *mut c_void, color_key: u32 }
     #[repr(C)]
     struct BitmapInfo {
         size: u32, width: i32, height: i32, planes: u16, bit_count: u16, compression: u32,
@@ -245,12 +233,18 @@ mod drag_image {
     #[repr(C)]
     struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
     #[repr(C)]
+    #[derive(Clone, Copy, PartialEq)]
+    struct Point { x: i32, y: i32 }
+    #[repr(C)]
     struct FileInfo { icon: *mut c_void, index: i32, attributes: u32, display: [u16; 260], kind: [u16; 80] }
-
-    #[link(name = "ole32")]
-    unsafe extern "system" {
-        fn CoCreateInstance(clsid: *const Guid, outer: *mut c_void, context: u32, iid: *const Guid, out: *mut Helper) -> i32;
+    #[repr(C)]
+    struct WindowClass {
+        style: u32, proc: unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize, class_extra: i32, window_extra: i32,
+        instance: *mut c_void, icon: *mut c_void, cursor: *mut c_void, background: *mut c_void, menu: *const u16, name: *const u16,
     }
+    #[repr(C)]
+    struct Msg { window: *mut c_void, message: u32, w: usize, l: isize, time: u32, point: Point, private: u32 }
+
     #[link(name = "shell32")]
     unsafe extern "system" {
         fn SHGetFileInfoW(path: *const u16, attributes: u32, info: *mut FileInfo, size: u32, flags: u32) -> usize;
@@ -262,6 +256,21 @@ mod drag_image {
         fn DrawIconEx(dc: *mut c_void, x: i32, y: i32, icon: *mut c_void, w: i32, h: i32, step: u32, brush: *mut c_void, flags: u32) -> i32;
         fn DestroyIcon(icon: *mut c_void) -> i32;
         fn DrawTextW(dc: *mut c_void, text: *const u16, len: i32, rect: *mut Rect, format: u32) -> i32;
+        fn RegisterClassW(class: *const WindowClass) -> u16;
+        fn DefWindowProcW(window: *mut c_void, message: u32, w: usize, l: isize) -> isize;
+        fn CreateWindowExW(ex_style: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32,
+            parent: *mut c_void, menu: *mut c_void, instance: *mut c_void, param: *mut c_void) -> *mut c_void;
+        fn DestroyWindow(window: *mut c_void) -> i32;
+        fn UpdateLayeredWindow(window: *mut c_void, screen: *mut c_void, position: *const Point, size: *const Point,
+            source: *mut c_void, source_point: *const Point, key: u32, blend: *const u32, flags: u32) -> i32;
+        fn SetWindowPos(window: *mut c_void, after: *mut c_void, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
+        fn GetCursorPos(point: *mut Point) -> i32;
+        fn PeekMessageW(msg: *mut Msg, window: *mut c_void, min: u32, max: u32, remove: u32) -> i32;
+        fn DispatchMessageW(msg: *const Msg) -> isize;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     }
     #[link(name = "gdi32")]
     unsafe extern "system" {
@@ -275,50 +284,135 @@ mod drag_image {
         fn SetTextColor(dc: *mut c_void, color: u32) -> u32;
         fn SetBkMode(dc: *mut c_void, mode: i32) -> i32;
         fn GdiFlush() -> i32;
+        fn GetStockObject(index: i32) -> *mut c_void;
     }
 
     const DT_SINGLELINE: u32 = 0x20;
     const DT_NOPREFIX: u32 = 0x800;
     const DT_CALCRECT: u32 = 0x400;
     const DT_END_ELLIPSIS: u32 = 0x8000;
-    const DT_PATH_ELLIPSIS: u32 = 0x4000;
     const DT_VCENTER: u32 = 0x4;
-
-    fn colorref([r, g, b]: [u8; 3]) -> u32 { r as u32 | (g as u32) << 8 | (b as u32) << 16 }
 
     struct Gdi(*mut c_void);
     impl Drop for Gdi { fn drop(&mut self) { if !self.0.is_null() { unsafe { DeleteObject(self.0); } } } }
     struct Dc(*mut c_void);
-    impl Drop for Dc { fn drop(&mut self) { unsafe { DeleteDC(self.0); } } }
-    struct HelperRef(Helper);
-    impl Drop for HelperRef { fn drop(&mut self) { unsafe { ((**self.0).release)(self.0); } } }
+    impl Drop for Dc { fn drop(&mut self) { if !self.0.is_null() { unsafe { DeleteDC(self.0); } } } }
 
-    pub(super) fn attach(object: &Data, paths: &[PathBuf], look: &DragLook) {
-        let Some((image, bitmap)) = render(paths, look) else { return };
-        unsafe {
-            let mut helper = ptr::null_mut();
-            if CoCreateInstance(&CLSID_DRAG_DROP_HELPER, ptr::null_mut(), 1, &IID_DRAG_SOURCE_HELPER2, &mut helper) < 0 || helper.is_null() {
-                return;
-            }
-            let helper = HelperRef(helper);
-            ((**helper.0).set_flags)(helper.0, DSH_ALLOWDROPDESCRIPTIONTEXT);
-            // On success the helper owns the bitmap; otherwise it is ours to delete.
-            if ((**helper.0).from_bitmap)(helper.0, &image, object.0) >= 0 { std::mem::forget(bitmap); }
+    /// A rendered card: premultiplied BGRA pixels, selected into `dc` for UpdateLayeredWindow.
+    pub(super) struct Card { pub width: i32, pub height: i32, dc: Dc, _bitmap: Gdi, #[cfg_attr(not(test), allow(dead_code))] bits: *mut u32 }
+    #[cfg(test)]
+    impl Card {
+        pub(super) fn pixels(&self) -> &[u32] {
+            // SAFETY: the DIB section lives as long as `_bitmap` and holds width × height pixels.
+            unsafe { std::slice::from_raw_parts(self.bits, (self.width * self.height) as usize) }
         }
     }
 
-    /// A premultiplied 32-bit card with rounded corners, the pointer over the icon.
-    fn render(paths: &[PathBuf], look: &DragLook) -> Option<(ShDragImage, Gdi)> {
+    /// Shows the card until dropped; its own thread keeps it beside the pointer, because
+    /// the Shell's drag loop holds this one.
+    pub(super) struct Follower { stop: Arc<AtomicBool>, thread: Option<std::thread::JoinHandle<()>> }
+    impl Follower {
+        pub(super) fn show(paths: &[PathBuf], look: &DragLook) -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let (paths, look, flag) = (paths.to_vec(), look.clone(), stop.clone());
+            let thread = std::thread::Builder::new().name("drag-card".into())
+                .spawn(move || follow(&paths, &look, &flag)).ok();
+            Self { stop, thread }
+        }
+    }
+    impl Drop for Follower {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+        }
+    }
+
+    unsafe extern "system" fn window_proc(window: *mut c_void, message: u32, w: usize, l: isize) -> isize {
+        const WM_NCHITTEST: u32 = 0x84;
+        const HTTRANSPARENT: isize = -1;
+        if message == WM_NCHITTEST { return HTTRANSPARENT; }
+        unsafe { DefWindowProcW(window, message, w, l) }
+    }
+
+    /// Where the card goes: below and right of the pointer like the label inside the
+    /// window, flipped to the other side near the edges of the screen.
+    fn place(pointer: Point, width: i32, height: i32, scale: f32) -> Point {
+        let (dx, dy) = ((16.0 * scale) as i32, (12.0 * scale) as i32);
+        let [left, top, right, bottom] = crate::win::work_area_at(pointer.x as f32, pointer.y as f32)
+            .map_or([i32::MIN, i32::MIN, i32::MAX, i32::MAX], |a| a.map(|v| v as i32));
+        let x = if pointer.x.saturating_add(dx + width) > right { pointer.x - dx - width } else { pointer.x + dx };
+        let y = if pointer.y.saturating_add(dy + height) > bottom { pointer.y - dy - height } else { pointer.y + dy };
+        Point { x: x.max(left), y: y.max(top) }
+    }
+
+    fn follow(paths: &[PathBuf], look: &DragLook, stop: &AtomicBool) {
+        let Some(card) = render(paths, look) else { return };
+        let scale = unsafe { GetDpiForSystem() }.max(96) as f32 / 96.0;
+        unsafe {
+            let name = crate::win::wide("FerrousCommanderDragCard");
+            let instance = GetModuleHandleW(ptr::null());
+            let class = WindowClass {
+                style: 0, proc: window_proc, class_extra: 0, window_extra: 0, instance, icon: ptr::null_mut(),
+                cursor: ptr::null_mut(), background: ptr::null_mut(), menu: ptr::null(), name: name.as_ptr(),
+            };
+            RegisterClassW(&class); // Fails harmlessly once already registered.
+            // Layered, transparent to the mouse, topmost, never activated, off the taskbar.
+            const EX: u32 = 0x0008_0000 | 0x0000_0020 | 0x0000_0008 | 0x0800_0000 | 0x0000_0080;
+            const WS_POPUP: u32 = 0x8000_0000;
+            let window = CreateWindowExW(EX, name.as_ptr(), ptr::null(), WS_POPUP, 0, 0, card.width, card.height,
+                ptr::null_mut(), ptr::null_mut(), instance, ptr::null_mut());
+            if window.is_null() { return; }
+            let mut pointer = Point { x: 0, y: 0 };
+            GetCursorPos(&mut pointer);
+            let size = Point { x: card.width, y: card.height };
+            let origin = Point { x: 0, y: 0 };
+            // BLENDFUNCTION: AC_SRC_OVER, opaque, per-pixel alpha.
+            let blend = u32::from_le_bytes([0, 0, 255, 1]);
+            let at = place(pointer, card.width, card.height, scale);
+            const ULW_ALPHA: u32 = 2;
+            UpdateLayeredWindow(window, ptr::null_mut(), &at, &size, card.dc.0, &origin, 0, &blend, ULW_ALPHA);
+            const SWP_SHOW: u32 = 0x0001 | 0x0010 | 0x0040; // no size, no activate, show
+            const HWND_TOPMOST: *mut c_void = -1isize as *mut c_void;
+            SetWindowPos(window, HWND_TOPMOST, at.x, at.y, 0, 0, SWP_SHOW);
+            let mut last = pointer;
+            let mut msg = std::mem::zeroed::<Msg>();
+            while !stop.load(Ordering::Relaxed) {
+                while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, 1) != 0 { DispatchMessageW(&msg); }
+                if GetCursorPos(&mut pointer) != 0 && pointer != last {
+                    last = pointer;
+                    let at = place(pointer, card.width, card.height, scale);
+                    SetWindowPos(window, HWND_TOPMOST, at.x, at.y, 0, 0, 0x0001 | 0x0010);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+            DestroyWindow(window);
+        }
+    }
+
+    fn mix(a: u32, b: u32, t: f32) -> u32 {
+        let channel = |shift: u32| {
+            let (x, y) = (((a >> shift) & 0xff) as f32, ((b >> shift) & 0xff) as f32);
+            ((x + (y - x) * t).round() as u32) << shift
+        };
+        channel(0) | channel(8) | channel(16) | 0xff00_0000
+    }
+    fn premultiply(p: u32, alpha: f32) -> u32 {
+        let channel = |shift: u32| ((((p >> shift) & 0xff) as f32 * alpha).round() as u32) << shift;
+        channel(0) | channel(8) | channel(16) | (((255.0 * alpha).round() as u32) << 24)
+    }
+
+    /// The card, matching the label inside the window: raised ground, accent edge, rounded corners.
+    pub(super) fn render(paths: &[PathBuf], look: &DragLook) -> Option<Card> {
         let (name, more) = super::drag_caption(paths);
         let scale = unsafe { GetDpiForSystem() }.max(96) as f32 / 96.0;
         let px = |v: f32| (v * scale).round() as i32;
         let icon_size = unsafe { GetSystemMetrics(11) }.max(16); // SM_CXICON, already scaled
-        let (pad, gap, max_text) = (px(10.0), px(10.0), px(280.0));
+        let (pad_x, pad_y, gap, max_text) = (px(12.0), px(8.0), px(10.0), px(300.0));
         unsafe {
             let dc = Dc(CreateCompatibleDC(ptr::null_mut()));
             if dc.0.is_null() { return None; }
             let face = crate::win::wide("Segoe UI");
-            let bold = Gdi(CreateFontW(-px(14.0), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()));
+            let bold = Gdi(CreateFontW(-px(13.0), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()));
             let plain = Gdi(CreateFontW(-px(12.0), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()));
             let measure = |font: &Gdi, text: &[u16]| {
                 SelectObject(dc.0, font.0);
@@ -326,14 +420,29 @@ mod drag_image {
                 DrawTextW(dc.0, text.as_ptr(), text.len() as i32, &mut r, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
                 (r.right.min(max_text), r.bottom)
             };
-            let name: Vec<u16> = name.encode_utf16().collect();
             let more: Option<Vec<u16>> = more.map(|m| m.encode_utf16().collect());
+            // A long name loses its middle, keeping its end and extension in view.
+            let mut name: Vec<u16> = name.encode_utf16().collect();
+            if measure(&bold, &name).0 >= max_text {
+                let chars: Vec<char> = String::from_utf16_lossy(&name).chars().collect();
+                let tail = chars.len().min(12);
+                let shortened = |head: usize| -> Vec<u16> {
+                    let text: String = chars[..head].iter().chain(['…'].iter()).chain(chars[chars.len() - tail..].iter()).collect();
+                    text.encode_utf16().collect()
+                };
+                let (mut low, mut high) = (0, chars.len() - tail);
+                while low < high {
+                    let mid = (low + high).div_ceil(2);
+                    if measure(&bold, &shortened(mid)).0 < max_text { low = mid } else { high = mid - 1 }
+                }
+                name = shortened(low);
+            }
             let (name_w, name_h) = measure(&bold, &name);
             let (more_w, more_h) = more.as_ref().map_or((0, 0), |m| measure(&plain, m));
             let text_w = name_w.max(more_w).max(1);
             let text_h = name_h + more_h;
-            let height = icon_size.max(text_h) + 2 * pad;
-            let width = pad + icon_size + gap + text_w + pad;
+            let height = icon_size.max(text_h) + 2 * pad_y;
+            let width = pad_x + icon_size + gap + text_w + pad_x;
 
             let info = BitmapInfo {
                 size: std::mem::size_of::<BitmapInfo>() as u32 - 4, width, height: -height, planes: 1, bit_count: 32,
@@ -342,59 +451,55 @@ mod drag_image {
             let mut bits = ptr::null_mut();
             let bitmap = Gdi(CreateDIBSection(dc.0, &info, 0, &mut bits, ptr::null_mut(), 0));
             if bitmap.0.is_null() || bits.is_null() { return None; }
-            let previous = SelectObject(dc.0, bitmap.0);
+            SelectObject(dc.0, bitmap.0);
             let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (width * height) as usize);
             let bgra = |[r, g, b]: [u8; 3]| 0xff00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32;
-            pixels.fill(bgra(look.background));
+            let ground = bgra(look.background);
+            pixels.fill(ground);
 
             // The first item's own icon, as Explorer shows it.
             let first: Vec<u16> = paths.first().map(|p| p.as_os_str().encode_wide().chain(Some(0)).collect()).unwrap_or_else(|| vec![0]);
             let mut file = FileInfo { icon: ptr::null_mut(), index: 0, attributes: 0, display: [0; 260], kind: [0; 80] };
             if SHGetFileInfoW(first.as_ptr(), 0, &mut file, std::mem::size_of::<FileInfo>() as u32, 0x100) != 0 && !file.icon.is_null() {
-                DrawIconEx(dc.0, pad, (height - icon_size) / 2, file.icon, icon_size, icon_size, 0, ptr::null_mut(), 3);
+                DrawIconEx(dc.0, pad_x, (height - icon_size) / 2, file.icon, icon_size, icon_size, 0, ptr::null_mut(), 3);
                 DestroyIcon(file.icon);
             }
             SetBkMode(dc.0, 1);
-            let left = pad + icon_size + gap;
+            let rgb = |[r, g, b]: [u8; 3]| r as u32 | (g as u32) << 8 | (b as u32) << 16;
+            let left = pad_x + icon_size + gap;
             let top = (height - text_h) / 2;
             let flags = DT_SINGLELINE | DT_NOPREFIX | DT_VCENTER;
             SelectObject(dc.0, bold.0);
-            SetTextColor(dc.0, colorref(look.text));
+            SetTextColor(dc.0, rgb(look.text));
             let mut r = Rect { left, top, right: left + text_w, bottom: top + name_h };
-            // A long name keeps its extension in view.
-            DrawTextW(dc.0, name.as_ptr(), name.len() as i32, &mut r, flags | DT_PATH_ELLIPSIS);
+            DrawTextW(dc.0, name.as_ptr(), name.len() as i32, &mut r, flags | DT_END_ELLIPSIS);
             if let Some(more) = &more {
                 SelectObject(dc.0, plain.0);
-                SetTextColor(dc.0, colorref(look.weak));
+                SetTextColor(dc.0, rgb(look.weak));
                 let mut r = Rect { left, top: top + name_h, right: left + text_w, bottom: top + text_h };
                 DrawTextW(dc.0, more.as_ptr(), more.len() as i32, &mut r, flags | DT_END_ELLIPSIS);
             }
             GdiFlush();
-            SelectObject(dc.0, previous);
+            // A font still selected into the DC could not be deleted.
+            SelectObject(dc.0, GetStockObject(17)); // DEFAULT_GUI_FONT
 
-            // GDI text leaves alpha at zero: make the card opaque, then cut its corners
-            // and draw its accent border.
-            let radius = px(6.0) as f32;
-            let border = bgra(look.accent);
+            // GDI leaves alpha at zero where it drew. Shape the card from a rounded
+            // rectangle's signed distance: a 1 px accent edge, smooth corners.
+            let radius = 6.0 * scale;
+            let accent = bgra(look.accent);
+            let (half_w, half_h) = (width as f32 / 2.0, height as f32 / 2.0);
             for y in 0..height {
                 for x in 0..width {
+                    let qx = (x as f32 + 0.5 - half_w).abs() - (half_w - radius);
+                    let qy = (y as f32 + 0.5 - half_h).abs() - (half_h - radius);
+                    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - radius;
                     let p = &mut pixels[(y * width + x) as usize];
-                    let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-                    let cx = fx.clamp(radius, width as f32 - radius);
-                    let cy = fy.clamp(radius, height as f32 - radius);
-                    let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
-                    if d > radius { *p = 0; }
-                    else if d > radius - 1.0 || (d == 0.0 && (x == 0 || y == 0 || x == width - 1 || y == height - 1)) { *p = border; }
-                    else { *p |= 0xff00_0000; }
+                    let edge = (outside + 1.5).clamp(0.0, 1.0);
+                    let coverage = (0.5 - outside).clamp(0.0, 1.0);
+                    *p = premultiply(mix(*p | 0xff00_0000, accent, edge), coverage);
                 }
             }
-            let image = ShDragImage {
-                size: [width, height],
-                offset: [pad + icon_size / 2, height / 2],
-                bitmap: bitmap.0,
-                color_key: 0xffff_ffff, // CLR_NONE: the alpha channel is used.
-            };
-            Some((image, bitmap))
+            Some(Card { width, height, dc, _bitmap: bitmap, bits: bits.cast() })
         }
     }
 }
@@ -452,8 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn a_drag_outside_the_window_carries_an_image_naming_the_files() {
-        let _ole = Ole::new().unwrap();
+    fn a_drag_outside_the_window_shows_a_card_naming_the_files() {
         let root = crate::windows_fs::shown(&std::fs::canonicalize(std::env::temp_dir()).unwrap()).join(format!("fc_dragimage_{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let file = root.join("Raport kwartalny.pdf");
@@ -464,23 +568,19 @@ mod tests {
         assert_eq!(drag_caption(&[file.clone(), other.clone()]).1.as_deref(), Some("+ 1 more item"));
         assert_eq!(drag_caption(&[file.clone(), other.clone(), root.clone()]).1.as_deref(), Some("+ 2 more items"));
         let look = DragLook { background: [40, 40, 40], text: [240, 240, 240], weak: [160, 160, 160], accent: [80, 140, 255] };
-        let object = data(&[file.clone(), other.clone()]).unwrap();
-        drag_image::attach(&object, &[file.clone(), other.clone()], &look);
-        // The Shell keeps the image it shows in the data object under this format.
-        let id = unsafe { RegisterClipboardFormatW(crate::win::wide("DragImageBits").as_ptr()) };
-        let format = Format { id: id as u16, target: ptr::null_mut(), aspect: 1, index: -1, medium: 1 };
-        let mut medium = Medium { kind: 0, memory: ptr::null_mut(), release: ptr::null_mut() };
-        unsafe {
-            checked(((**object.0).get_data)(object.0, &format, &mut medium)).expect("no drag image was attached");
-            // SHDRAGIMAGE: the size comes first, and the card must be wider than tall.
-            let p = GlobalLock(medium.memory).cast::<i32>();
-            assert!(!p.is_null());
-            let (w, h) = (ptr::read_unaligned(p), ptr::read_unaligned(p.add(1)));
-            GlobalUnlock(medium.memory);
-            assert!(w > h && h >= 32, "unexpected drag image size {w}x{h}");
-            ReleaseStgMedium(&mut medium);
+        let card = drag_card::render(&[file.clone(), other.clone()], &look).unwrap();
+        let (w, h) = (card.width, card.height);
+        assert!(w > h && h >= 32, "unexpected card size {w}x{h}");
+        let pixels = card.pixels();
+        // Rounded corners are see-through; the middle of the card is solid, with no
+        // pixel left half transparent by GDI's text.
+        assert_eq!(pixels[0], 0);
+        assert_eq!(pixels[(w * h - 1) as usize], 0);
+        for y in h / 4..h * 3 / 4 {
+            for x in w / 8..w * 7 / 8 {
+                assert_eq!(pixels[(y * w + x) as usize] >> 24, 0xff, "pixel {x},{y}");
+            }
         }
-        drop(object);
         std::fs::remove_dir_all(root).unwrap();
     }
 
