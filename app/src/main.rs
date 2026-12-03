@@ -6,6 +6,7 @@ mod background;
 mod archive;
 mod chrome;
 mod compress;
+mod drag_card;
 mod drives;
 mod folder_loader;
 mod fsx;

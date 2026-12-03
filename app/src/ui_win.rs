@@ -923,11 +923,7 @@ impl App {
             // Keep pane/favorite drops local; hand the selection to the Shell
             // once the user leaves our window while holding the mouse button.
             egui::DragAndDrop::clear_payload(ctx);
-            let rgb = |c: egui::Color32| [c.r(), c.g(), c.b()];
-            let look = crate::file_transfer::DragLook {
-                background: rgb(self.pal.raised), text: rgb(self.pal.text),
-                weak: rgb(self.pal.text_weak), accent: rgb(self.pal.accent),
-            };
+            let look = crate::drag_card::DragLook::new(&self.pal);
             match crate::file_transfer::drag(&payload.0, &look) {
                 Ok(true) => self.acts.push(Act::Refresh),
                 Ok(false) => {}, // Escape or an unsupported destination.

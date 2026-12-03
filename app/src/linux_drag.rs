@@ -23,6 +23,7 @@ pub fn handoff(app: &mut crate::app::App, ctx: &egui::Context, frame: &eframe::F
         HAD_FOCUS.store(false, Relaxed);
         return;
     };
+    crate::drag_card::warm();
     // Keep checking even when winit stops delivering motion at the surface edge.
     ctx.request_repaint_after(Duration::from_millis(10));
     let (rect, pos, delta, down, focused) = ctx.input(|i| (i.content_rect(), i.pointer.hover_pos(),
@@ -36,9 +37,15 @@ pub fn handoff(app: &mut crate::app::App, ctx: &egui::Context, frame: &eframe::F
     if !outward { return; }
     egui::DragAndDrop::clear_payload(ctx);
     HAD_FOCUS.store(false, Relaxed);
+    let look = crate::drag_card::DragLook::new(&app.pal);
     let result = match wayland {
         Some(_) => match frame.window_handle().map(|w| w.as_raw()) {
-            Ok(RawWindowHandle::Wayland(window)) => wayland::start(window.surface, &paths.0),
+            Ok(RawWindowHandle::Wayland(window)) => {
+                // The compositor scales a fractional output down from the next whole scale.
+                let scale = ctx.pixels_per_point().ceil().max(1.0) as u32;
+                let card = crate::drag_card::render(&paths.0, &look, scale);
+                wayland::start(window.surface, &paths.0, card, scale)
+            }
             _ => Err("Wayland surface unavailable".into()),
         }.map(|()| false),
         None => (|| {
@@ -54,7 +61,7 @@ pub fn handoff(app: &mut crate::app::App, ctx: &egui::Context, frame: &eframe::F
                 (xlib.XUngrabPointer)(display.as_ptr().cast(), CURRENT_TIME as _);
                 (xlib.XSync)(display.as_ptr().cast(), 0);
             }
-            drag(&paths.0).map_err(|e| e.to_string())
+            drag(&paths.0, &look, ctx.pixels_per_point()).map_err(|e| e.to_string())
         })(),
     };
     match result {
@@ -80,19 +87,26 @@ mod wayland {
         backend::{Backend, ObjectId}, event_created_child, globals::{registry_queue_init, GlobalListContents},
         protocol::{wl_data_device::{self, WlDataDevice}, wl_data_device_manager::{DndAction, WlDataDeviceManager},
             wl_data_offer::WlDataOffer, wl_data_source::{self, WlDataSource}, wl_pointer::{self, WlPointer},
-            wl_registry::WlRegistry, wl_seat::WlSeat, wl_surface::WlSurface},
+            wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_registry::WlRegistry, wl_seat::WlSeat,
+            wl_shm::{self, WlShm}, wl_shm_pool::WlShmPool, wl_surface::WlSurface},
         Connection, Dispatch, Proxy, QueueHandle, WEnum,
     };
 
     const BTN_LEFT: u32 = 0x110;
 
-    struct Native { conn: Connection, qh: QueueHandle<State>, manager: WlDataDeviceManager, device: WlDataDevice }
+    struct Native {
+        conn: Connection, qh: QueueHandle<State>, manager: WlDataDeviceManager, device: WlDataDevice,
+        /// For the drag icon; a drag still works without them.
+        compositor: Option<WlCompositor>, shm: Option<WlShm>,
+    }
+    /// The drag icon's surface and buffer, kept until the drag ends.
+    struct Icon { surface: WlSurface, buffer: WlBuffer }
     #[derive(Default)]
-    struct Shared { press: Option<u32>, outcome: Option<bool>, ctx: Option<egui::Context> }
+    struct Shared { press: Option<u32>, outcome: Option<bool>, ctx: Option<egui::Context>, icon: Option<Icon> }
     struct State;
 
     static NATIVE: OnceLock<Result<Native, String>> = OnceLock::new();
-    static SHARED: Mutex<Shared> = Mutex::new(Shared { press: None, outcome: None, ctx: None });
+    static SHARED: Mutex<Shared> = Mutex::new(Shared { press: None, outcome: None, ctx: None, icon: None });
 
     fn shared() -> std::sync::MutexGuard<'static, Shared> {
         SHARED.lock().unwrap_or_else(|e| e.into_inner())
@@ -110,17 +124,52 @@ mod wayland {
             // A second wl_pointer receives the same button serials as winit's.
             seat.get_pointer(&qh, ());
             let device = manager.get_data_device(&seat, &qh, ());
+            // Version 4 at most: the icon's offset from the pointer travels with attach.
+            let compositor: Option<WlCompositor> = globals.bind(&qh, 3..=4, ()).ok();
+            let shm: Option<WlShm> = globals.bind(&qh, 1..=1, ()).ok();
             queue.roundtrip(&mut State).map_err(|e| e.to_string())?;
             std::thread::Builder::new().name("wayland-dnd".into()).spawn(move || {
                 while queue.blocking_dispatch(&mut State).is_ok() {}
             }).map_err(|e| e.to_string())?;
-            Ok(Native { conn, qh, manager, device })
+            Ok(Native { conn, qh, manager, device, compositor, shm })
         }).as_ref().map(|_| ()).map_err(Clone::clone)
     }
 
     pub fn take_outcome() -> Option<bool> { shared().outcome.take() }
 
-    pub fn start(surface: NonNull<c_void>, paths: &[std::path::PathBuf]) -> Result<(), String> {
+    /// A surface showing the card, for the compositor to carry beside the pointer.
+    fn icon(n: &Native, card: &crate::drag_card::Card, scale: u32) -> Option<Icon> {
+        use std::os::fd::AsFd;
+        let (compositor, shm) = (n.compositor.as_ref()?, n.shm.as_ref()?);
+        let size = card.bgra.len();
+        // Safety: a fresh anonymous file; its descriptor is owned right away.
+        let fd = unsafe { libc::memfd_create(c"ferrous-drag-card".as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 { return None; }
+        let file = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+        (&file).write_all(&card.bgra).ok()?;
+        let pool = shm.create_pool(file.as_fd(), size as i32, &n.qh, ());
+        let buffer = pool.create_buffer(0, card.width as i32, card.height as i32, card.width as i32 * 4,
+            wl_shm::Format::Argb8888, &n.qh, ());
+        pool.destroy(); // The buffer keeps the memory alive.
+        let surface = compositor.create_surface(&n.qh, ());
+        surface.set_buffer_scale(scale as i32);
+        Some(Icon { surface, buffer })
+    }
+
+    /// Shows the icon once start_drag has made it one: only then does the compositor
+    /// read the attach offset as the card's place beside the pointer.
+    fn present(icon: &Icon) {
+        let (dx, dy) = crate::drag_card::OFFSET;
+        icon.surface.attach(Some(&icon.buffer), dx, dy);
+        icon.surface.damage(0, 0, i32::MAX, i32::MAX);
+        icon.surface.commit();
+    }
+
+    fn drop_icon(icon: Option<Icon>) {
+        if let Some(icon) = icon { icon.surface.destroy(); icon.buffer.destroy(); }
+    }
+
+    pub fn start(surface: NonNull<c_void>, paths: &[std::path::PathBuf], card: Option<crate::drag_card::Card>, scale: u32) -> Result<(), String> {
         let Some(Ok(n)) = NATIVE.get() else { return Err("Wayland file drag is unavailable".into()) };
         let bytes = super::uri_list(paths).map_err(|e| e.to_string())?;
         let serial = shared().press.ok_or("Could not start file drag; release the mouse and try again")?;
@@ -130,13 +179,18 @@ mod wayland {
         let source = n.manager.create_data_source(&n.qh, Arc::new(bytes));
         source.offer(super::URI_LIST.into());
         source.set_actions(DndAction::Copy);
-        n.device.start_drag(Some(&source), &origin, None, serial);
+        let icon = card.and_then(|card| icon(n, &card, scale));
+        n.device.start_drag(Some(&source), &origin, icon.as_ref().map(|i| &i.surface), serial);
+        if let Some(icon) = &icon { present(icon); }
+        // A drag still under way from before owns the previous icon no longer.
+        drop_icon(std::mem::replace(&mut shared().icon, icon));
         n.conn.flush().map_err(|e| e.to_string())
     }
 
     fn finish(source: &WlDataSource, ok: bool) {
         source.destroy();
         let mut s = shared();
+        drop_icon(s.icon.take());
         s.outcome = Some(ok);
         if let Some(ctx) = &s.ctx { ctx.request_repaint(); }
     }
@@ -184,7 +238,7 @@ mod wayland {
             fn event(_: &mut Self, _: &$t, _: <$t as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
         }
     )*} }
-    ignore!(WlSeat, WlDataDeviceManager, WlDataOffer);
+    ignore!(WlSeat, WlDataDeviceManager, WlDataOffer, WlCompositor, WlShm, WlShmPool, WlBuffer, WlSurface);
 }
 
 const URI_LIST: &str = "text/uri-list";
@@ -262,10 +316,66 @@ fn destination(c: &impl Connection, root: Window, aware: Atom) -> Result<(Window
     Ok((found.0, found.1, packed))
 }
 
-fn drag(paths: &[PathBuf]) -> Result<bool> {
+/// The card beside the pointer during an Xdnd drag: an override-redirect window with
+/// per-pixel alpha that the mouse passes through. Destroyed with the connection.
+struct X11Card { window: Window, gc: Gcontext, card: crate::drag_card::Card, screen: (i32, i32), scale: i32 }
+
+impl X11Card {
+    fn show(c: &impl Connection, screen: usize, paths: &[PathBuf], look: &crate::drag_card::DragLook, ppp: f32) -> Option<Self> {
+        let roots = &c.setup().roots[screen];
+        // Without a 32-bit visual there is no transparency; skip the card rather than
+        // show black corners.
+        let visual = roots.allowed_depths.iter().filter(|d| d.depth == 32)
+            .flat_map(|d| d.visuals.iter()).find(|v| v.class == VisualClass::TRUE_COLOR)?.visual_id;
+        let scale = ppp.round().max(1.0) as u32;
+        let card = crate::drag_card::render(paths, look, scale)?;
+        let (width, height) = (u16::try_from(card.width).ok()?, u16::try_from(card.height).ok()?);
+        let colormap = c.generate_id().ok()?;
+        c.create_colormap(ColormapAlloc::NONE, colormap, roots.root, visual).ok()?;
+        let window = c.generate_id().ok()?;
+        c.create_window(32, window, roots.root, -10000, -10000, width, height, 0, WindowClass::INPUT_OUTPUT, visual,
+            &CreateWindowAux::new().override_redirect(1).background_pixel(0).border_pixel(0).colormap(colormap)
+                .event_mask(EventMask::EXPOSURE)).ok()?;
+        // An empty input region: drop targets beneath still see the pointer.
+        use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
+        if let Ok(cookie) = c.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, window, 0, 0, &[]) { cookie.ignore_error(); }
+        let gc = c.generate_id().ok()?;
+        c.create_gc(gc, window, &CreateGCAux::new()).ok()?;
+        c.map_window(window).ok()?;
+        Some(Self { window, gc, card, screen: (roots.width_in_pixels as i32, roots.height_in_pixels as i32), scale: scale as i32 })
+    }
+
+    fn paint(&self, c: &impl Connection) -> Result<()> {
+        // In bands of rows that each fit one request. The pixels are little-endian ARGB.
+        let row = self.card.width as usize * 4;
+        let rows = ((c.maximum_request_bytes().saturating_sub(64)) / row).max(1);
+        for (k, band) in self.card.bgra.chunks(rows * row).enumerate() {
+            c.put_image(ImageFormat::Z_PIXMAP, self.window, self.gc, self.card.width as u16, (band.len() / row) as u16,
+                0, (k * rows) as i16, 0, 32, band)?;
+        }
+        c.flush()?;
+        Ok(())
+    }
+
+    /// Below and right of the pointer, flipped to the other side near the screen's edges.
+    fn follow(&self, c: &impl Connection, packed: u32) -> Result<()> {
+        let (px, py) = ((packed >> 16) as u16 as i16 as i32, packed as u16 as i16 as i32);
+        let (dx, dy) = crate::drag_card::OFFSET;
+        let (dx, dy) = (dx * self.scale, dy * self.scale);
+        let (w, h) = (self.card.width as i32, self.card.height as i32);
+        let x = if px + dx + w > self.screen.0 { px - dx - w } else { px + dx };
+        let y = if py + dy + h > self.screen.1 { py - dy - h } else { py + dy };
+        c.configure_window(self.window, &ConfigureWindowAux::new().x(x.max(0)).y(y.max(0)).stack_mode(StackMode::ABOVE))?;
+        Ok(())
+    }
+}
+
+fn drag(paths: &[PathBuf], look: &crate::drag_card::DragLook, ppp: f32) -> Result<bool> {
     let bytes = uri_list(paths)?;
     let (c, screen) = x11rb::connect(None)?;
     let root = c.setup().roots[screen].root;
+    let card = X11Card::show(&c, screen, paths, look, ppp);
+    let mut card_at = None;
     let a = Atoms::new(&c)?.reply()?;
     let source = c.generate_id()?;
     let pointer = c.query_pointer(root)?.reply()?;
@@ -303,6 +413,9 @@ fn drag(paths: &[PathBuf]) -> Result<bool> {
     loop {
         while let Some(event) = c.poll_for_event()? {
             match event {
+                Event::Expose(e) if card.as_ref().is_some_and(|k| k.window == e.window) && e.count == 0 => {
+                    if let Some(card) = &card { card.paint(&c)?; }
+                }
                 Event::KeyPress(key) => {
                     let map = c.get_keyboard_mapping(key.detail, 1)?.reply()?;
                     if map.keysyms.contains(&0xff1b) {
@@ -359,6 +472,10 @@ fn drag(paths: &[PathBuf]) -> Result<bool> {
                 None => destination(&c, root, a.XdndAware)?,
             };
             if released.is_some() { final_position = Some((next, next_version, packed)); }
+            if let Some(card) = &card && card_at != Some(packed) {
+                card.follow(&c, packed)?;
+                card_at = Some(packed);
+            }
             if next != target {
                 if target != NONE { message(&c, target, a.XdndLeave, [source, 0, 0, 0, 0])?; }
                 target = next;
@@ -511,7 +628,8 @@ mod tests {
                 c.flush().unwrap();
                 received
             });
-            assert_eq!(drag(&paths).unwrap(), accept);
+            let look = crate::drag_card::DragLook { background: [40, 40, 40], text: [240; 3], weak: [160; 3], accent: [80, 140, 255], dark: true, round: true };
+            assert_eq!(drag(&paths, &look, 1.0).unwrap(), accept);
             let received = receiver.join().unwrap();
             assert_eq!(received, accept.then(|| expected.clone()));
             assert_eq!(std::fs::read(&file).unwrap(), b"original");

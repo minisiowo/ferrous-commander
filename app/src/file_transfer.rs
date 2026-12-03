@@ -203,20 +203,8 @@ pub(crate) fn text() -> String {
 }
 pub fn left_button_down() -> bool { unsafe { GetAsyncKeyState(1) < 0 } }
 
-/// Colours of the card that follows the pointer outside the window, as RGB.
-#[derive(Clone)]
-pub struct DragLook { pub background: [u8; 3], pub text: [u8; 3], pub weak: [u8; 3], pub accent: [u8; 3] }
-
-/// What the image says: the first item's name, and how many more come with it.
-fn drag_caption(paths: &[PathBuf]) -> (String, Option<String>) {
-    let first = paths.first().map(|p| crate::fsx::display_name(p)).unwrap_or_default();
-    let more = match paths.len() {
-        0 | 1 => None,
-        2 => Some("+ 1 more item".into()),
-        n => Some(format!("+ {} more items", n - 1)),
-    };
-    (first, more)
-}
+pub use crate::drag_card::DragLook;
+use crate::drag_card::caption as drag_caption;
 
 /// A card beside the pointer while the Shell carries files out of the window: the first
 /// item's icon and name, as the label inside the window shows them. It is a layered,
@@ -567,7 +555,7 @@ mod tests {
         assert_eq!(drag_caption(std::slice::from_ref(&file)), ("Raport kwartalny.pdf".into(), None));
         assert_eq!(drag_caption(&[file.clone(), other.clone()]).1.as_deref(), Some("+ 1 more item"));
         assert_eq!(drag_caption(&[file.clone(), other.clone(), root.clone()]).1.as_deref(), Some("+ 2 more items"));
-        let look = DragLook { background: [40, 40, 40], text: [240, 240, 240], weak: [160, 160, 160], accent: [80, 140, 255] };
+        let look = DragLook { background: [40, 40, 40], text: [240, 240, 240], weak: [160, 160, 160], accent: [80, 140, 255], dark: true, round: true };
         let card = drag_card::render(&[file.clone(), other.clone()], &look).unwrap();
         let (w, h) = (card.width, card.height);
         assert!(w > h && h >= 32, "unexpected card size {w}x{h}");
