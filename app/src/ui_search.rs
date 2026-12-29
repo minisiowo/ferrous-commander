@@ -537,7 +537,7 @@ impl App {
         };
         let pal = self.pal;
         let mut action = None;
-        let blocked = self.dialog.is_some() || !self.notices.is_empty();
+        let blocked = self.dialog.is_some() || self.localsend_chooser.is_some() || !self.notices.is_empty();
         let closed = Panel::new("Search", pal, Icon::Glyph("🔍", None))
             .info("Files & folders")
             .fit_screen(ctx, vec2(1080.0, 740.0), vec2(640.0, 480.0))

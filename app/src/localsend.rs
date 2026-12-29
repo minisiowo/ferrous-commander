@@ -11,6 +11,10 @@
 //!   `flatpak run --file-forwarding org.localsend.localsend_app @@ <paths...> @@`.
 //! - The Windows Inno installer places `localsend_app.exe` under `{autopf}\LocalSend`.
 
+mod omarchy;
+
+pub(crate) use omarchy::{Device, omarchy_devices, omarchy_send};
+
 #[cfg(any(target_os = "linux", windows))]
 use std::ffi::OsStr;
 #[cfg(windows)]

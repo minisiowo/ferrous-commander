@@ -3401,3 +3401,240 @@ fn localsend_context_menu_and_result_toasts() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn localsend_omarchy_lookup_and_request_toasts() {
+    use crate::app::{LocalSendLookup, ToastKind};
+    use crate::background::Task;
+    use crate::localsend::Device;
+
+    let movie = std::path::PathBuf::from("/tmp/fc_mock_movie.mp4");
+    let notes = std::path::PathBuf::from("/tmp/fc_mock_notes.txt");
+    let pixel = Device {
+        alias: "Pixel 8".into(),
+        fingerprint: "fp-pixel".into(),
+        address: "192.168.1.42".into(),
+    };
+
+    let ctx = egui::Context::default();
+    let mut app = App::new(Some(std::env::temp_dir().join("unused_ls_lookup.png")));
+
+    // Ok(Some(devices)) opens the chooser without emitting a toast.
+    app.localsend_lookup_pending.push((
+        vec![movie.clone()],
+        Task::done(LocalSendLookup::Devices(vec![pixel.clone()])),
+    ));
+    frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    assert!(app.localsend_lookup_pending.is_empty());
+    assert!(app.toasts.is_empty());
+    let chooser = app.localsend_chooser.as_ref().expect("chooser opens for Some(devices)");
+    assert_eq!(chooser.paths, vec![movie.clone()]);
+    assert_eq!(chooser.devices, vec![pixel.clone()]);
+
+    // Ok(Some(empty)) also opens the chooser (never falls back to GUI).
+    app.localsend_chooser = None;
+    app.localsend_lookup_pending.push((
+        vec![movie.clone()],
+        Task::done(LocalSendLookup::Devices(Vec::new())),
+    ));
+    frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    let chooser = app.localsend_chooser.as_ref().expect("chooser opens for Some(empty)");
+    assert!(chooser.devices.is_empty());
+    assert!(app.toasts.is_empty());
+
+    // Error lookup reports error toast without opening chooser or falling back.
+    app.localsend_chooser = None;
+    app.localsend_lookup_pending.push((
+        vec![movie.clone()],
+        Task::done(LocalSendLookup::Error("daemon unreachable".into())),
+    ));
+    // Standard GUI fallback result still reports standard message.
+    app.localsend_lookup_pending.push((
+        vec![movie.clone(), notes.clone()],
+        Task::done(LocalSendLookup::Standard(Ok(()))),
+    ));
+    frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    assert!(app.localsend_chooser.is_none());
+    let seen: Vec<(ToastKind, &str)> = app.toasts.iter().map(|t| (t.kind, t.text.as_str())).collect();
+    assert_eq!(
+        seen,
+        vec![
+            (ToastKind::Error, "Couldn't send with LocalSend: daemon unreachable"),
+            (ToastKind::Info, "Opened 2 files in LocalSend. Choose a device to send"),
+        ]
+    );
+
+    // Omarchy send results toast request status, not transfer completion.
+    app.toasts.clear();
+    app.localsend_send_pending.push(((vec![movie.clone()], "Pixel 8".into()), Task::done(Ok(()))));
+    app.localsend_send_pending.push(((vec![movie.clone(), notes.clone()], "Pixel 8".into()), Task::done(Ok(()))));
+    app.localsend_send_pending.push(((vec![movie.clone()], "Pixel 8".into()), Task::done(Err("rejected".into()))));
+    app.localsend_send_pending.push(((vec![movie.clone()], "Pixel 8".into()), Task::done(Err(String::new()))));
+    frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    assert!(app.localsend_send_pending.is_empty());
+    let seen: Vec<(ToastKind, &str)> = app.toasts.iter().map(|t| (t.kind, t.text.as_str())).collect();
+    assert_eq!(
+        seen,
+        vec![
+            (ToastKind::Info, "Send request started for fc_mock_movie.mp4 to Pixel 8"),
+            (ToastKind::Info, "Send request started for 2 files to Pixel 8"),
+            (ToastKind::Error, "Couldn't start LocalSend request to Pixel 8: rejected"),
+            (ToastKind::Error, "Couldn't start LocalSend request to Pixel 8"),
+        ]
+    );
+}
+
+#[test]
+fn localsend_chooser_ui_cancel_selection_and_refresh_state() {
+    use crate::app::LocalSendChooser;
+    use crate::background::Task;
+    use crate::localsend::Device;
+
+    let movie = std::path::PathBuf::from("/tmp/fc_chooser_movie.mp4");
+    let notes = std::path::PathBuf::from("/tmp/fc_chooser_notes.txt");
+    let dev_a = Device {
+        alias: "Pixel 8".into(),
+        fingerprint: "fp-a".into(),
+        address: "192.168.1.42".into(),
+    };
+    let dev_b = Device {
+        alias: "Work Laptop".into(),
+        fingerprint: "fp-b".into(),
+        address: "192.168.1.88".into(),
+    };
+
+    let ctx = egui::Context::default();
+    let mut app = App::new(Some(std::env::temp_dir().join("unused_ls_chooser.png")));
+
+    let snapshot = |ctx: &egui::Context, app: &mut App| -> egui::FullOutput {
+        frame(ctx, app, vec![], Modifiers::NONE);
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 750.0))),
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        );
+        out.textures_delta.clear();
+        out
+    };
+    let find_text = |out: &egui::FullOutput, needle: &str| -> Option<Pos2> {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) if t.galley.job.text == needle => {
+                Some(Rect::from_min_size(t.pos, t.galley.size()).center())
+            }
+            _ => None,
+        })
+    };
+    let click = |ctx: &egui::Context, app: &mut App, pos: Pos2| {
+        frame(ctx, app, vec![Event::PointerMoved(pos)], Modifiers::NONE);
+        for pressed in [true, false] {
+            frame(
+                ctx,
+                app,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+                Modifiers::NONE,
+            );
+        }
+    };
+
+    // Empty state shows filename and closes cleanly on Escape without sending.
+    app.localsend_chooser = Some(LocalSendChooser::new(vec![movie.clone()], Vec::new()));
+    let out = snapshot(&ctx, &mut app);
+    assert!(find_text(&out, "Sending fc_chooser_movie.mp4").is_some());
+    assert!(find_text(&out, "No nearby LocalSend devices found.").is_some());
+    key(&ctx, &mut app, Key::Escape, Modifiers::NONE);
+    assert!(app.localsend_chooser.is_none());
+    assert!(app.localsend_send_pending.is_empty());
+
+    // Multi-file chooser renders count, device aliases/addresses, and selects without sending.
+    app.localsend_chooser = Some(LocalSendChooser::new(
+        vec![movie.clone(), notes.clone()],
+        vec![dev_a.clone(), dev_b.clone()],
+    ));
+    let out = snapshot(&ctx, &mut app);
+    assert!(find_text(&out, "Sending 2 files").is_some());
+    assert!(find_text(&out, "Pixel 8").is_some());
+    assert!(find_text(&out, "192.168.1.42").is_some());
+    assert!(find_text(&out, "Work Laptop").is_some());
+    assert!(find_text(&out, "192.168.1.88").is_some());
+
+    // Single-click selects the device row without starting a send.
+    let dev_a_pos = find_text(&out, "Pixel 8").expect("Pixel 8 row visible");
+    click(&ctx, &mut app, dev_a_pos);
+    assert_eq!(
+        app.localsend_chooser.as_ref().and_then(|c| c.selected.as_deref()),
+        Some("fp-a")
+    );
+    assert!(app.localsend_send_pending.is_empty());
+
+    // Arrow navigation moves selection and keeps clamping at ends.
+    key(&ctx, &mut app, Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(
+        app.localsend_chooser.as_ref().and_then(|c| c.selected.as_deref()),
+        Some("fp-b")
+    );
+    key(&ctx, &mut app, Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(
+        app.localsend_chooser.as_ref().and_then(|c| c.selected.as_deref()),
+        Some("fp-b")
+    );
+    key(&ctx, &mut app, Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(
+        app.localsend_chooser.as_ref().and_then(|c| c.selected.as_deref()),
+        Some("fp-a")
+    );
+
+    // Refresh task completion updates devices, retains matching selection, schedules async re-query,
+    // and never falls back to GUI on Ok(None) or Err.
+    {
+        let chooser = app.localsend_chooser.as_mut().unwrap();
+        chooser.requeries_left = 1;
+        chooser.refreshing = true;
+        chooser.task = Some(Task::done(Ok(Some(vec![dev_a.clone()]))));
+        chooser.poll(&ctx, &app.wake);
+        assert_eq!(chooser.devices, vec![dev_a.clone()]);
+        assert_eq!(chooser.selected.as_deref(), Some("fp-a"));
+        assert!(chooser.refreshing);
+        assert!(chooser.requery_at.is_some());
+        assert_eq!(chooser.requeries_left, 0);
+
+        // Final refresh removing selected device clears selection and stops refreshing.
+        chooser.requery_at = None;
+        chooser.task = Some(Task::done(Ok(Some(vec![dev_b.clone()]))));
+        chooser.poll(&ctx, &app.wake);
+        assert_eq!(chooser.devices, vec![dev_b.clone()]);
+        assert!(chooser.selected.is_none());
+        assert!(!chooser.refreshing);
+        assert!(chooser.requery_at.is_none());
+
+        // Ok(None) on refresh sets an inline error without GUI fallback or dropping devices.
+        chooser.task = Some(Task::done(Ok(None)));
+        chooser.poll(&ctx, &app.wake);
+        assert_eq!(
+            chooser.error.as_deref(),
+            Some("Omarchy LocalSend daemon is no longer running.")
+        );
+        assert_eq!(chooser.devices, vec![dev_b.clone()]);
+        assert!(!chooser.refreshing);
+
+        // RPC error sets an inline error without GUI fallback.
+        chooser.task = Some(Task::done(Err("rpc timeout".into())));
+        chooser.poll(&ctx, &app.wake);
+        assert_eq!(chooser.error.as_deref(), Some("rpc timeout"));
+        assert!(!chooser.refreshing);
+    }
+
+    // Cancel button closes chooser without sending.
+    let out = snapshot(&ctx, &mut app);
+    assert!(find_text(&out, "rpc timeout").is_some());
+    let cancel_pos = find_text(&out, "Cancel").expect("Cancel button visible");
+    click(&ctx, &mut app, cancel_pos);
+    assert!(app.localsend_chooser.is_none());
+    assert!(app.localsend_send_pending.is_empty());
+}
+

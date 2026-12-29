@@ -96,6 +96,154 @@ pub(crate) fn localsend_menu_label(count: usize) -> String {
     }
 }
 
+/// Delay between follow-up queries after an Omarchy LocalSend refresh.
+pub(crate) const LOCALSEND_REQUERY_DELAY: Duration = Duration::from_millis(800);
+/// Number of follow-up queries after a refresh because discovery is async.
+pub(crate) const LOCALSEND_REQUERIES: u8 = 2;
+
+/// Outcome of the initial worker lookup when the user triggers LocalSend.
+pub(crate) enum LocalSendLookup {
+    /// Omarchy daemon wasn't active (`Ok(None)`), so standard GUI launch ran.
+    Standard(Result<(), String>),
+    /// Omarchy daemon is active (`Ok(Some(devices))`), show the chooser.
+    Devices(Vec<crate::localsend::Device>),
+    /// Omarchy RPC failed; report without falling back to the GUI.
+    Error(String),
+}
+
+/// State for the native Omarchy LocalSend device chooser dialog.
+pub(crate) struct LocalSendChooser {
+    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) devices: Vec<crate::localsend::Device>,
+    pub(crate) refreshing: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) selected: Option<String>,
+    pub(crate) task: Option<Task<Result<Option<Vec<crate::localsend::Device>>, String>>>,
+    pub(crate) requery_at: Option<Instant>,
+    pub(crate) requeries_left: u8,
+}
+
+impl LocalSendChooser {
+    pub(crate) fn new(paths: Vec<PathBuf>, devices: Vec<crate::localsend::Device>) -> Self {
+        Self {
+            paths,
+            devices,
+            refreshing: false,
+            error: None,
+            selected: None,
+            task: None,
+            requery_at: None,
+            requeries_left: 0,
+        }
+    }
+
+    pub(crate) fn file_summary(&self) -> String {
+        if self.paths.len() == 1 {
+            fsx::display_name(&self.paths[0])
+        } else {
+            format!("{} files", self.paths.len())
+        }
+    }
+
+    pub(crate) fn selected_device(&self) -> Option<&crate::localsend::Device> {
+        let fp = self.selected.as_deref()?;
+        self.devices.iter().find(|d| d.fingerprint == fp)
+    }
+
+    pub(crate) fn move_selection(&mut self, delta: isize) {
+        if self.devices.is_empty() {
+            self.selected = None;
+            return;
+        }
+        let next = match self
+            .selected
+            .as_deref()
+            .and_then(|fp| self.devices.iter().position(|d| d.fingerprint == fp))
+        {
+            Some(i) => (i as isize + delta).clamp(0, self.devices.len() as isize - 1) as usize,
+            None if delta < 0 => self.devices.len() - 1,
+            None => 0,
+        };
+        self.selected = Some(self.devices[next].fingerprint.clone());
+    }
+
+    pub(crate) fn start_refresh(&mut self, wake: &Wake) {
+        self.error = None;
+        self.requery_at = None;
+        self.requeries_left = LOCALSEND_REQUERIES;
+        self.refreshing = true;
+        self.task = Some(Task::spawn(wake, || crate::localsend::omarchy_devices(true)));
+    }
+
+    pub(crate) fn apply_refresh(
+        &mut self,
+        result: Result<Option<Vec<crate::localsend::Device>>, String>,
+    ) {
+        match result {
+            Ok(Some(devices)) => {
+                self.devices = devices;
+                self.error = None;
+                if let Some(fp) = &self.selected
+                    && !self.devices.iter().any(|d| d.fingerprint == *fp)
+                {
+                    self.selected = None;
+                }
+                if self.requeries_left > 0 {
+                    self.requeries_left -= 1;
+                    self.requery_at = Some(Instant::now() + LOCALSEND_REQUERY_DELAY);
+                    self.refreshing = true;
+                } else {
+                    self.requery_at = None;
+                    self.refreshing = false;
+                }
+            }
+            Ok(None) => {
+                self.apply_refresh_error("Omarchy LocalSend daemon is no longer running.".into());
+            }
+            Err(err) => {
+                let message = if err.trim().is_empty() {
+                    "Couldn't refresh nearby devices.".into()
+                } else {
+                    err
+                };
+                self.apply_refresh_error(message);
+            }
+        }
+    }
+
+    fn apply_refresh_error(&mut self, message: String) {
+        self.error = Some(message);
+        self.requery_at = None;
+        self.requeries_left = 0;
+        self.refreshing = false;
+    }
+
+    pub(crate) fn poll(&mut self, ctx: &egui::Context, wake: &Wake) {
+        if let Some(task) = self.task.take() {
+            match task.poll() {
+                Polled::Running => {
+                    self.task = Some(task);
+                    return;
+                }
+                Polled::Done(result) => self.apply_refresh(result),
+                Polled::Lost => {
+                    self.apply_refresh_error("Device refresh stopped unexpectedly.".into());
+                }
+            }
+        }
+        if let Some(at) = self.requery_at {
+            let now = Instant::now();
+            if now >= at {
+                self.requery_at = None;
+                self.refreshing = true;
+                self.task = Some(Task::spawn(wake, || crate::localsend::omarchy_devices(false)));
+            } else {
+                ctx.request_repaint_after(at.saturating_duration_since(now));
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DriveInfo {
     pub path: PathBuf,
@@ -480,6 +628,9 @@ pub struct App {
     pub toasts: Vec<Toast>,
     open_with_pending: Vec<(PathBuf, Task<Result<(), String>>)>,
     pub(crate) localsend_pending: Vec<(Vec<PathBuf>, Task<Result<(), String>>)>,
+    pub(crate) localsend_lookup_pending: Vec<(Vec<PathBuf>, Task<LocalSendLookup>)>,
+    pub(crate) localsend_send_pending: Vec<((Vec<PathBuf>, String), Task<Result<(), String>>)>,
+    pub(crate) localsend_chooser: Option<LocalSendChooser>,
     /// The names below home, for the quick palette.
     pub index: crate::index::Service,
     /// Drives being ejected: mount point and name, and the eventual outcome.
@@ -679,6 +830,9 @@ impl App {
             toasts: Vec::new(),
             open_with_pending: Vec::new(),
             localsend_pending: Vec::new(),
+            localsend_lookup_pending: Vec::new(),
+            localsend_send_pending: Vec::new(),
+            localsend_chooser: None,
             // Tests index only the folders they name, never the real home.
             index: if cfg!(test) { crate::index::Service::new(None, None) } else { crate::index::Service::for_home() },
             ejecting: Vec::new(),
@@ -945,6 +1099,22 @@ impl App {
         }
         for (paths, result) in take_finished(&mut self.localsend_pending) {
             self.report_localsend(&paths, result.unwrap_or_else(|| Err("LocalSend stopped unexpectedly".into())));
+        }
+        for (paths, result) in take_finished(&mut self.localsend_lookup_pending) {
+            match result.unwrap_or(LocalSendLookup::Error("LocalSend stopped unexpectedly".into())) {
+                LocalSendLookup::Standard(res) => self.report_localsend(&paths, res),
+                LocalSendLookup::Devices(devices) => {
+                    self.localsend_chooser = Some(LocalSendChooser::new(paths, devices));
+                }
+                LocalSendLookup::Error(err) => self.report_localsend(&paths, Err(err)),
+            }
+        }
+        for ((paths, alias), result) in take_finished(&mut self.localsend_send_pending) {
+            self.report_localsend_request(
+                &paths,
+                &alias,
+                result.unwrap_or_else(|| Err("LocalSend stopped unexpectedly".into())),
+            );
         }
         while let Some(result) = self.folders.receive() {
             // A watcher result may predate a change of the folder's sorting.
@@ -1781,8 +1951,74 @@ impl App {
             return;
         }
         let sent = paths.clone();
-        let task = Task::spawn(&self.wake, move || crate::localsend::send(&paths));
-        self.localsend_pending.push((sent, task));
+        let task = Task::spawn(&self.wake, move || match crate::localsend::omarchy_devices(false) {
+            Ok(None) => LocalSendLookup::Standard(crate::localsend::send(&paths)),
+            Ok(Some(devices)) => LocalSendLookup::Devices(devices),
+            Err(err) => LocalSendLookup::Error(err),
+        });
+        self.localsend_lookup_pending.push((sent, task));
+    }
+
+    pub(crate) fn send_with_localsend_device(
+        &mut self,
+        paths: Vec<PathBuf>,
+        device: crate::localsend::Device,
+    ) {
+        if paths.is_empty() {
+            self.toast(
+                ToastKind::Error,
+                "Couldn't send with LocalSend: Select at least one local file",
+            );
+            return;
+        }
+        let sent = paths.clone();
+        let alias = if device.alias.trim().is_empty() {
+            device.address.clone()
+        } else {
+            device.alias
+        };
+        let fingerprint = device.fingerprint;
+        let task = Task::spawn(&self.wake, move || {
+            crate::localsend::omarchy_send(&paths, &fingerprint)
+        });
+        self.localsend_send_pending.push(((sent, alias), task));
+    }
+
+    pub(crate) fn report_localsend_request(
+        &mut self,
+        paths: &[PathBuf],
+        device_label: &str,
+        result: Result<(), String>,
+    ) {
+        let target = if device_label.trim().is_empty() {
+            "the selected device"
+        } else {
+            device_label.trim()
+        };
+        match result {
+            Ok(()) => {
+                let message = if paths.len() == 1 {
+                    format!(
+                        "Send request started for {} to {target}",
+                        fsx::display_name(&paths[0])
+                    )
+                } else {
+                    format!(
+                        "Send request started for {} files to {target}",
+                        paths.len()
+                    )
+                };
+                self.toast(ToastKind::Info, message);
+            }
+            Err(e) => {
+                let message = if e.is_empty() {
+                    format!("Couldn't start LocalSend request to {target}")
+                } else {
+                    format!("Couldn't start LocalSend request to {target}: {e}")
+                };
+                self.toast(ToastKind::Error, message);
+            }
+        }
     }
 
     pub(crate) fn report_localsend(&mut self, paths: &[PathBuf], result: Result<(), String>) {

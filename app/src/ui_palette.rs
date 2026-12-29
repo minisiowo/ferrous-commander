@@ -651,7 +651,7 @@ impl App {
     pub fn palette_ui(&mut self, ctx: &egui::Context) {
         let Some(mut palette) = self.palette.take() else { return };
         // A question that came up meanwhile needs the keyboard more.
-        if self.dialog.is_some() || !self.notices.is_empty() { return; }
+        if self.dialog.is_some() || self.localsend_chooser.is_some() || !self.notices.is_empty() { return; }
         let mut verdict = if std::mem::take(&mut palette.fresh) { None } else { self.palette_keys(&mut palette, ctx) };
         let before = palette.query.clone();
         let pal = self.pal;

@@ -229,6 +229,7 @@ impl App {
     pub fn dialogs(&mut self, ctx: &egui::Context) {
         #[cfg(not(windows))]
         self.app_chooser_ui(ctx);
+        self.localsend_chooser_ui(ctx);
         #[cfg(target_os = "linux")]
         if let Some(mut properties) = self.properties.take() {
             let (keep, changed) = properties.show(ctx, self.pal);
@@ -626,6 +627,192 @@ impl App {
         } else if !closed && !cancel {
             if chooser.loading { ctx.request_repaint_after(std::time::Duration::from_millis(100)); }
             self.app_chooser = Some(chooser);
+        }
+    }
+
+    fn localsend_chooser_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut chooser) = self.localsend_chooser.take() else { return };
+        chooser.poll(ctx, &self.wake);
+        let pal = self.pal;
+        let summary = chooser.file_summary();
+        let ext = (chooser.paths.len() == 1)
+            .then(|| chooser.paths[0].extension().map(|e| e.to_string_lossy().into_owned()))
+            .flatten()
+            .unwrap_or_default();
+        let icon = if chooser.paths.len() == 1 {
+            Icon::Entry(fsx::Kind::from_ext(&ext), &ext)
+        } else {
+            Icon::Glyph("⬆", Some(pal.accent))
+        };
+        let mut send_to: Option<crate::localsend::Device> = None;
+        let mut refresh = false;
+        let mut cancel = false;
+        let closed = Panel::new("Send with LocalSend", pal, icon)
+            .info(&summary)
+            .fixed_width(440.0)
+            .window(|w| w.id(egui::Id::unique("localsend_device_chooser")).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)))
+            .show(ctx, |ui| {
+                let (down, up, enter, esc) = ui.input(|i| {
+                    (
+                        i.key_pressed(Key::ArrowDown),
+                        i.key_pressed(Key::ArrowUp),
+                        i.key_pressed(Key::Enter),
+                        i.key_pressed(Key::Escape),
+                    )
+                });
+                if down { chooser.move_selection(1); }
+                if up { chooser.move_selection(-1); }
+                if esc { cancel = true; }
+                chrome::body(ui, |ui| {
+                    let intro = if chooser.paths.len() == 1 {
+                        format!("Sending {}", fsx::display_name(&chooser.paths[0]))
+                    } else {
+                        format!("Sending {} files", chooser.paths.len())
+                    };
+                    let intro_resp = ui.label(RichText::new(intro).color(pal.text).strong());
+                    if chooser.paths.len() > 1 {
+                        let names = chooser
+                            .paths
+                            .iter()
+                            .map(|p| fsx::display_name(p))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        intro_resp.on_hover_text(names);
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Nearby devices").color(pal.text_weak).small());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if chooser.refreshing {
+                                ui.label(RichText::new("Searching…").color(pal.text_weak).small());
+                                ui.add(egui::Spinner::new().size(12.0));
+                            } else if !chooser.devices.is_empty() {
+                                let found = if chooser.devices.len() == 1 {
+                                    "1 found".into()
+                                } else {
+                                    format!("{} found", chooser.devices.len())
+                                };
+                                ui.label(RichText::new(found).color(pal.text_weak).small());
+                            }
+                        });
+                    });
+                    if let Some(err) = &chooser.error {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(err).color(hex("#ef7063")).small());
+                    }
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, true])
+                        .min_scrolled_height(120.0)
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            if chooser.devices.is_empty() {
+                                ui.add_space(28.0);
+                                ui.vertical_centered(|ui| {
+                                    if chooser.refreshing {
+                                        ui.label(RichText::new("Searching for nearby LocalSend devices…").color(pal.text_weak));
+                                    } else {
+                                        ui.label(RichText::new("No nearby LocalSend devices found.").color(pal.text));
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new("Make sure LocalSend is open on the other device, then click Refresh.")
+                                                .color(pal.text_weak)
+                                                .small(),
+                                        );
+                                    }
+                                });
+                                ui.add_space(28.0);
+                            } else {
+                                for device in &chooser.devices {
+                                    let is_selected = chooser.selected.as_deref() == Some(device.fingerprint.as_str());
+                                    let desired = vec2(ui.available_width(), 44.0);
+                                    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+                                    if resp.clicked() {
+                                        chooser.selected = Some(device.fingerprint.clone());
+                                    }
+                                    if resp.double_clicked() && !cancel {
+                                        chooser.selected = Some(device.fingerprint.clone());
+                                        send_to = Some(device.clone());
+                                    }
+                                    let fill = if is_selected {
+                                        pal.accent.linear_multiply(0.18)
+                                    } else if resp.hovered() {
+                                        pal.hover
+                                    } else {
+                                        egui::Color32::TRANSPARENT
+                                    };
+                                    let stroke = if is_selected {
+                                        Stroke::new(1.0, pal.accent)
+                                    } else {
+                                        Stroke::NONE
+                                    };
+                                    ui.painter().rect(rect, pal.corner(), fill, stroke, egui::StrokeKind::Inside);
+                                    let text_left = rect.min.x + 10.0;
+                                    let alias_text = if device.alias.trim().is_empty() {
+                                        "Unknown device"
+                                    } else {
+                                        device.alias.as_str()
+                                    };
+                                    let alias_font = egui::FontId::proportional(13.0);
+                                    let addr_font = egui::FontId::proportional(11.0);
+                                    let room = (rect.width() - 20.0).max(40.0);
+                                    let alias_shown = crate::ui::fit_text(ui.painter(), alias_text, &alias_font, room);
+                                    let addr_shown = crate::ui::fit_text(ui.painter(), &device.address, &addr_font, room);
+                                    ui.painter().text(
+                                        pos2(text_left, rect.min.y + 15.0),
+                                        Align2::LEFT_CENTER,
+                                        alias_shown,
+                                        alias_font,
+                                        pal.text,
+                                    );
+                                    ui.painter().text(
+                                        pos2(text_left, rect.min.y + 31.0),
+                                        Align2::LEFT_CENTER,
+                                        addr_shown,
+                                        addr_font,
+                                        pal.text_weak,
+                                    );
+                                    ui.add_space(2.0);
+                                }
+                            }
+                        });
+                });
+                let can_send = chooser.selected_device().is_some();
+                if enter && !cancel && can_send && send_to.is_none() {
+                    send_to = chooser.selected_device().cloned();
+                }
+                chrome::footer(ui, pal, |ui| {
+                    let send_btn = egui::Button::new("Send");
+                    if ui.add_enabled(can_send, send_btn).on_hover_text("Enter").clicked() {
+                        send_to = chooser.selected_device().cloned();
+                    }
+                    if ui.button("Cancel").on_hover_text("Esc").clicked() {
+                        cancel = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let busy = chooser.task.is_some();
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("⟳ Refresh"))
+                            .on_hover_text("Scan for nearby LocalSend devices")
+                            .clicked()
+                        {
+                            refresh = true;
+                        }
+                    });
+                });
+            });
+        if let Some(device) = send_to.filter(|_| !cancel && !closed) {
+            self.send_with_localsend_device(chooser.paths, device);
+        } else if !closed && !cancel {
+            if refresh && chooser.task.is_none() {
+                chooser.start_refresh(&self.wake);
+            }
+            if chooser.task.is_some() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            }
+            self.localsend_chooser = Some(chooser);
         }
     }
 
