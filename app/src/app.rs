@@ -47,6 +47,55 @@ pub fn is_computer(p: &Path) -> bool {
     p.as_os_str().is_empty()
 }
 
+/// Whether a path points to a local file location rather than a virtual folder
+/// ("This PC") or a known remote/virtual mount (UNC share on Windows, GVfs on Linux).
+/// Performs path checks only, without touching the filesystem.
+pub(crate) fn is_local_file_path(path: &Path) -> bool {
+    if is_computer(path) || !path.is_absolute() || path.parent().is_none() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if crate::gvfs::is_gvfs_path(path) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Local file paths eligible for LocalSend, preserving the order given.
+/// Returns `None` when empty or when any item is a folder or not a local path.
+pub(crate) fn localsend_selection<'a>(
+    items: impl IntoIterator<Item = (&'a Path, bool)>,
+) -> Option<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for (path, is_dir) in items {
+        if is_dir || !is_local_file_path(path) {
+            return None;
+        }
+        files.push(path.to_path_buf());
+    }
+    (!files.is_empty()).then_some(files)
+}
+
+/// Label for the LocalSend context menu action.
+pub(crate) fn localsend_menu_label(count: usize) -> String {
+    if count == 1 {
+        "Send with LocalSend".into()
+    } else {
+        format!("Send {count} files with LocalSend")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DriveInfo {
     pub path: PathBuf,
@@ -196,7 +245,7 @@ impl Pane {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ToastKind {
     Info,
     Success,
@@ -363,6 +412,7 @@ pub enum Act {
     ClosePanel(usize),
     ToggleSplit(usize),
     OpenWith(PathBuf, Option<crate::openwith::AppEntry>),
+    SendWithLocalSend(Vec<PathBuf>),
     /// Unpack these archives into this folder, or next to each archive.
     Extract(Vec<PathBuf>, Option<PathBuf>),
     /// Ask for a name and format, then pack these items in the pane's folder.
@@ -429,6 +479,7 @@ pub struct App {
     pub jobs: Vec<Job>,
     pub toasts: Vec<Toast>,
     open_with_pending: Vec<(PathBuf, Task<Result<(), String>>)>,
+    pub(crate) localsend_pending: Vec<(Vec<PathBuf>, Task<Result<(), String>>)>,
     /// The names below home, for the quick palette.
     pub index: crate::index::Service,
     /// Drives being ejected: mount point and name, and the eventual outcome.
@@ -627,6 +678,7 @@ impl App {
             jobs: Vec::new(),
             toasts: Vec::new(),
             open_with_pending: Vec::new(),
+            localsend_pending: Vec::new(),
             // Tests index only the folders they name, never the real home.
             index: if cfg!(test) { crate::index::Service::new(None, None) } else { crate::index::Service::for_home() },
             ejecting: Vec::new(),
@@ -890,6 +942,9 @@ impl App {
         self.index.poll(&self.wake);
         for (path, result) in take_finished(&mut self.open_with_pending) {
             self.report_opened(&path, result.unwrap_or_else(|| Err("Application handler stopped unexpectedly".into())));
+        }
+        for (paths, result) in take_finished(&mut self.localsend_pending) {
+            self.report_localsend(&paths, result.unwrap_or_else(|| Err("LocalSend stopped unexpectedly".into())));
         }
         while let Some(result) = self.folders.receive() {
             // A watcher result may predate a change of the folder's sorting.
@@ -1717,6 +1772,46 @@ impl App {
         }
     }
 
+    pub(crate) fn send_with_localsend(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            self.toast(
+                ToastKind::Error,
+                "Couldn't send with LocalSend: Select at least one local file",
+            );
+            return;
+        }
+        let sent = paths.clone();
+        let task = Task::spawn(&self.wake, move || crate::localsend::send(&paths));
+        self.localsend_pending.push((sent, task));
+    }
+
+    pub(crate) fn report_localsend(&mut self, paths: &[PathBuf], result: Result<(), String>) {
+        match result {
+            Ok(()) => {
+                let message = if paths.len() == 1 {
+                    format!(
+                        "Opened {} in LocalSend. Choose a device to send",
+                        fsx::display_name(&paths[0])
+                    )
+                } else {
+                    format!(
+                        "Opened {} files in LocalSend. Choose a device to send",
+                        paths.len()
+                    )
+                };
+                self.toast(ToastKind::Info, message);
+            }
+            Err(e) => {
+                let message = if e.is_empty() {
+                    "Couldn't send with LocalSend".into()
+                } else {
+                    format!("Couldn't send with LocalSend: {e}")
+                };
+                self.toast(ToastKind::Error, message);
+            }
+        }
+    }
+
     pub fn new_tab(&mut self, i: usize, path: Option<PathBuf>, switch: bool) {
         // config NewTabClonesCurrent = True, CreateTabAfterCurrent = True
         let pane = &mut self.panes[i];
@@ -2055,6 +2150,7 @@ impl App {
                 let task = Task::spawn(&self.wake, move || crate::openwith::launch(&path, app.as_ref()));
                 self.open_with_pending.push((p, task));
             }
+            Act::SendWithLocalSend(paths) => self.send_with_localsend(paths),
             Act::Compress(i, paths) => {
                 let folder = self.panes[i].path().to_path_buf();
                 let sources = crate::compress::outermost(

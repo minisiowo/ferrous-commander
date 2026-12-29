@@ -309,6 +309,21 @@ impl SearchTab {
             .map(|e| e.path.clone())
             .collect()
     }
+    fn localsend_paths(&self) -> Option<Vec<PathBuf>> {
+        if self.selected.is_empty() {
+            return None;
+        }
+        let run = self.run.as_ref()?;
+        let entries = run.results.lock().unwrap();
+        crate::app::localsend_selection(
+            self.view
+                .iter()
+                .filter_map(|&i| entries.get(i))
+                .filter(|e| self.selected.contains(&e.path))
+                .take(self.selected.len())
+                .map(|e| (e.path.as_path(), e.is_dir)),
+        )
+    }
     fn cursor_entry(&self) -> Option<Entry> {
         let entry = self
             .run
@@ -408,6 +423,7 @@ impl SearchUi {
 enum Action {
     Open,
     ShowFolder,
+    SendWithLocalSend,
     Copy,
     Cut,
     Trash,
@@ -594,11 +610,18 @@ impl App {
                 .or_else(|| paths.first().cloned());
             if !matches!(
                 action,
-                Action::Open | Action::ShowFolder | Action::CopyPaths
+                Action::Open | Action::ShowFolder | Action::SendWithLocalSend | Action::CopyPaths
             ) {
                 paths = fsx::outermost_paths(paths);
             }
             match action {
+                Action::SendWithLocalSend => match tab.localsend_paths() {
+                    Some(send_paths) => self.acts.push(Act::SendWithLocalSend(send_paths)),
+                    None => self.toast(
+                        crate::app::ToastKind::Error,
+                        "Couldn't send with LocalSend: Select local files only",
+                    ),
+                },
                 Action::Copy | Action::Cut => {
                     self.copy_paths_to_clipboard(paths, matches!(action, Action::Cut), ctx)
                 }
@@ -1344,6 +1367,32 @@ impl App {
                         for (text, a) in [
                             ("Show in folder", Action::ShowFolder),
                             ("Open", Action::Open),
+                        ] {
+                            if ui.button(text).clicked() {
+                                *action = Some(a);
+                                ui.close();
+                            }
+                        }
+                        let localsend_count = if tab.selected.contains(&e.path) {
+                            if e.is_dir || !crate::app::is_local_file_path(&e.path) {
+                                None
+                            } else if tab.selected.len() == 1 {
+                                Some(1)
+                            } else {
+                                tab.localsend_paths().map(|p| p.len())
+                            }
+                        } else {
+                            tab.localsend_paths().map(|p| p.len())
+                        };
+                        if let Some(count) = localsend_count
+                            && ui
+                                .button(crate::app::localsend_menu_label(count))
+                                .clicked()
+                        {
+                            *action = Some(Action::SendWithLocalSend);
+                            ui.close();
+                        }
+                        for (text, a) in [
                             ("Copy", Action::Copy),
                             ("Cut", Action::Cut),
                             ("Copy paths", Action::CopyPaths),

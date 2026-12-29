@@ -58,6 +58,39 @@ fn open_with_apps(
     })
 }
 
+fn localsend_menu_action(
+    ui: &mut Ui,
+    pane: &crate::app::Pane,
+    e: &Entry,
+    entries: &[Entry],
+) -> Option<Vec<PathBuf>> {
+    if is_computer(pane.path()) || e.is_dir || !crate::app::is_local_file_path(&e.path) {
+        return None;
+    }
+    let paths = if !pane.selected.contains(&e.path) || pane.selected.len() == 1 {
+        vec![e.path.clone()]
+    } else {
+        let paths = crate::app::localsend_selection(
+            pane.view
+                .iter()
+                .filter_map(|&k| entries.get(k))
+                .filter(|entry| pane.selected.contains(&entry.path))
+                .take(pane.selected.len())
+                .map(|entry| (entry.path.as_path(), entry.is_dir)),
+        )?;
+        if paths.len() != pane.selected.len() {
+            return None;
+        }
+        paths
+    };
+    let label = crate::app::localsend_menu_label(paths.len());
+    if !ui.button(&label).clicked() {
+        return None;
+    }
+    ui.close();
+    Some(paths)
+}
+
 /// File-list columns from Default.json.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Col {
@@ -713,7 +746,7 @@ impl App {
                         self.drop_zones
                             .push((rr, DropTarget::Folder(e.path.clone())));
                     }
-                    resp.context_menu(|ui| self.item_menu(ui, i, e));
+                    resp.context_menu(|ui| self.item_menu(ui, i, e, &listing.entries));
                 }
             })
         });
@@ -1092,7 +1125,7 @@ impl App {
         });
     }
 
-    fn item_menu(&mut self, ui: &mut Ui, i: usize, e: &Entry) {
+    fn item_menu(&mut self, ui: &mut Ui, i: usize, e: &Entry, entries: &[Entry]) {
         let act = |ui: &mut Ui, label: &str, a: Act, acts: &mut Vec<Act>| {
             if ui.button(label).clicked() {
                 acts.push(a);
@@ -1150,6 +1183,9 @@ impl App {
                 ui.separator();
                 act(ui, "Choose another app...", Act::OpenWith(e.path.clone(), None), &mut acts);
             });
+        }
+        if let Some(send_paths) = localsend_menu_action(ui, &self.panes[i], e, entries) {
+            acts.push(Act::SendWithLocalSend(send_paths));
         }
         if e.is_dir {
             ui.menu_button("Open in...", |ui| {

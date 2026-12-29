@@ -343,3 +343,46 @@ fn search_preview_uses_its_own_loader_and_never_replaces_the_main_preview() {
     );
     assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.job.text.contains("independent preview"))));
 }
+
+#[test]
+fn search_localsend_selection_follows_sort_order_and_rejects_folders() {
+    let root = std::env::temp_dir();
+    let mut tab = SearchTab::new(0, root.clone(), false);
+    let movie = Entry::named(root.join("movie.mp4"), "movie.mp4".into(), false, fsx::Kind::Video);
+    let notes = Entry::named(root.join("notes.txt"), "notes.txt".into(), false, fsx::Kind::Text);
+    let folder = Entry::named(root.join("videos"), "videos".into(), true, fsx::Kind::Folder);
+    let entries = vec![notes.clone(), folder.clone(), movie.clone()];
+    tab.run = Some(Search {
+        results: Arc::new(Mutex::new(entries)),
+        done: Arc::new(AtomicBool::new(true)),
+        cancel: Arc::new(AtomicBool::new(false)),
+        scanned: Arc::new(AtomicUsize::new(3)),
+        progress: Arc::new(Mutex::new(search::Progress {
+            outcome: Outcome::Complete,
+            ..Default::default()
+        })),
+    });
+    tab.sort = Column::Name;
+    tab.ascending = true;
+    tab.sort_dirty = true;
+    tab.collect();
+
+    assert_eq!(tab.localsend_paths(), None);
+
+    tab.selected = [movie.path.clone()].into_iter().collect();
+    assert_eq!(tab.localsend_paths(), Some(vec![movie.path.clone()]));
+
+    tab.selected = [movie.path.clone(), notes.path.clone()].into_iter().collect();
+    assert_eq!(tab.localsend_paths(), Some(vec![movie.path.clone(), notes.path.clone()]));
+
+    tab.ascending = false;
+    tab.sort_dirty = true;
+    tab.collect();
+    assert_eq!(tab.localsend_paths(), Some(vec![notes.path.clone(), movie.path.clone()]));
+
+    tab.selected = [folder.path.clone()].into_iter().collect();
+    assert_eq!(tab.localsend_paths(), None);
+
+    tab.selected = [movie.path.clone(), folder.path.clone()].into_iter().collect();
+    assert_eq!(tab.localsend_paths(), None);
+}

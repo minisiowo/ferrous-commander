@@ -29,6 +29,7 @@ mod linux_drag;
 mod linux_clipboard;
 mod keymap;
 mod launch;
+mod localsend;
 mod lua_config;
 mod media_edit;
 mod omarchy;

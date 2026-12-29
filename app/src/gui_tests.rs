@@ -3218,3 +3218,186 @@ fn the_theme_button_lists_the_themes_to_choose_from() {
     assert_eq!(app.st.theme, ThemeId::Custom("mine".into()), "own themes are in the list too");
 }
 
+#[test]
+fn localsend_selection_allows_local_files_including_movies() {
+    use crate::app::{computer, is_local_file_path, localsend_menu_label, localsend_selection};
+
+    let root = std::env::temp_dir().join(format!("fc_localsend_sel_{}", std::process::id()));
+    let folder = root.join("videos");
+    let movie = root.join("holiday.mp4");
+    let clip = root.join("clip.mkv");
+    let notes = root.join("notes.txt");
+
+    assert!(is_local_file_path(&movie));
+    assert!(!is_local_file_path(&computer()));
+    assert!(!is_local_file_path(std::path::Path::new("relative/movie.mp4")));
+    #[cfg(target_os = "linux")]
+    {
+        assert!(!is_local_file_path(std::path::Path::new("/")));
+        if let Some(gvfs_root) = crate::gvfs::root() {
+            assert!(!is_local_file_path(&gvfs_root.join("smb-share:server=nas,share=media/movie.mp4")));
+            assert!(!is_local_file_path(&gvfs_root.join("mtp:host=Phone/DCIM/movie.mp4")));
+        }
+    }
+    #[cfg(windows)]
+    {
+        assert!(!is_local_file_path(std::path::Path::new(r"C:\")));
+        assert!(!is_local_file_path(std::path::Path::new(r"\\server\share\movie.mp4")));
+        assert!(!is_local_file_path(std::path::Path::new(r"\\?\UNC\server\share\movie.mp4")));
+    }
+
+    assert_eq!(localsend_selection([]), None);
+    assert_eq!(localsend_selection([(movie.as_path(), false)]), Some(vec![movie.clone()]));
+    assert_eq!(
+        localsend_selection([(notes.as_path(), false), (clip.as_path(), false), (movie.as_path(), false)]),
+        Some(vec![notes.clone(), clip.clone(), movie.clone()]),
+        "selection order must be preserved"
+    );
+    assert_eq!(localsend_selection([(folder.as_path(), true)]), None);
+    assert_eq!(localsend_selection([(movie.as_path(), false), (folder.as_path(), true)]), None);
+    assert_eq!(localsend_selection([(computer().as_path(), false)]), None);
+
+    assert_eq!(localsend_menu_label(1), "Send with LocalSend");
+    assert_eq!(localsend_menu_label(2), "Send 2 files with LocalSend");
+    assert_eq!(localsend_menu_label(3), "Send 3 files with LocalSend");
+}
+
+#[test]
+fn localsend_context_menu_and_result_toasts() {
+    use crate::app::ToastKind;
+    use crate::background::Task;
+
+    let root = std::env::temp_dir().join(format!("fc_localsend_ui_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let folder = root.join("folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    let movie = root.join("movie.mp4");
+    let notes = root.join("notes.txt");
+    std::fs::write(&movie, b"movie").unwrap();
+    std::fs::write(&notes, b"notes").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = App::new(Some(root.join("unused.png")));
+    app.panes[0].tab().path = root.clone();
+    wait_for_rows(&ctx, &mut app, 3);
+
+    let snapshot = |ctx: &egui::Context, app: &mut App| -> egui::FullOutput {
+        frame(ctx, app, vec![], Modifiers::NONE);
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 750.0))),
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        );
+        out.textures_delta.clear();
+        out
+    };
+    let find_text = |out: &egui::FullOutput, needle: &str| -> Option<Pos2> {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) if t.galley.job.text == needle => {
+                Some(Rect::from_min_size(t.pos, t.galley.size()).center())
+            }
+            _ => None,
+        })
+    };
+    let has_localsend = |out: &egui::FullOutput| -> bool {
+        out.shapes.iter().any(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) => t.galley.job.text.contains("LocalSend"),
+            _ => false,
+        })
+    };
+    let right_click = |ctx: &egui::Context, app: &mut App, pos: Pos2| {
+        frame(ctx, app, vec![Event::PointerMoved(pos)], Modifiers::NONE);
+        for pressed in [true, false] {
+            frame(
+                ctx,
+                app,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+                Modifiers::NONE,
+            );
+        }
+    };
+    let close_menu = |ctx: &egui::Context, app: &mut App| {
+        frame(ctx, app, vec![key_event(Key::Escape, false, Modifiers::NONE)], Modifiers::NONE);
+        frame(ctx, app, vec![], Modifiers::NONE);
+    };
+
+    // Single movie file.
+    let out = snapshot(&ctx, &mut app);
+    let movie_pos = find_text(&out, "movie.mp4").expect("movie row is visible");
+    right_click(&ctx, &mut app, movie_pos);
+    let out = snapshot(&ctx, &mut app);
+    assert!(find_text(&out, "Send with LocalSend").is_some(), "single movie offers LocalSend");
+    close_menu(&ctx, &mut app);
+
+    // Multiple selected local files (movie + text).
+    app.panes[0].selected = [movie.clone(), notes.clone()].into_iter().collect();
+    let out = snapshot(&ctx, &mut app);
+    let movie_pos = find_text(&out, "movie.mp4").expect("movie row is visible");
+    right_click(&ctx, &mut app, movie_pos);
+    let out = snapshot(&ctx, &mut app);
+    assert!(find_text(&out, "Send 2 files with LocalSend").is_some(), "multi-file selection shows count");
+    close_menu(&ctx, &mut app);
+
+    // Mixed file + folder selection.
+    app.panes[0].selected = [movie.clone(), folder.clone()].into_iter().collect();
+    let out = snapshot(&ctx, &mut app);
+    let movie_pos = find_text(&out, "movie.mp4").expect("movie row is visible");
+    right_click(&ctx, &mut app, movie_pos);
+    let out = snapshot(&ctx, &mut app);
+    assert!(!has_localsend(&out), "mixed file and folder selection hides LocalSend");
+    close_menu(&ctx, &mut app);
+
+    // Single folder.
+    app.panes[0].selected = [folder.clone()].into_iter().collect();
+    let out = snapshot(&ctx, &mut app);
+    let folder_pos = find_text(&out, "folder").expect("folder row is visible");
+    right_click(&ctx, &mut app, folder_pos);
+    let out = snapshot(&ctx, &mut app);
+    assert!(!has_localsend(&out), "folder selection hides LocalSend");
+    close_menu(&ctx, &mut app);
+
+    // Re-selecting multiple files after mixed/folder selection restores LocalSend.
+    app.panes[0].selected = [movie.clone(), notes.clone()].into_iter().collect();
+    let out = snapshot(&ctx, &mut app);
+    let movie_pos = find_text(&out, "movie.mp4").expect("movie row is visible");
+    right_click(&ctx, &mut app, movie_pos);
+    let out = snapshot(&ctx, &mut app);
+    assert!(find_text(&out, "Send 2 files with LocalSend").is_some(), "re-selected files restore LocalSend");
+    close_menu(&ctx, &mut app);
+
+    // Result handling via pending task queue (without invoking the real LocalSend binary).
+    app.toasts.clear();
+    app.localsend_pending.push((vec![movie.clone()], Task::done(Ok(()))));
+    app.localsend_pending.push((vec![movie.clone(), notes.clone()], Task::done(Ok(()))));
+    app.localsend_pending.push((vec![movie.clone()], Task::done(Err("LocalSend isn't installed".into()))));
+    app.localsend_pending.push((vec![movie.clone()], Task::done(Err(String::new()))));
+    frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    assert!(app.localsend_pending.is_empty());
+    let seen: Vec<(ToastKind, &str)> = app.toasts.iter().map(|t| (t.kind, t.text.as_str())).collect();
+    assert_eq!(
+        seen,
+        vec![
+            (ToastKind::Info, "Opened movie.mp4 in LocalSend. Choose a device to send"),
+            (ToastKind::Info, "Opened 2 files in LocalSend. Choose a device to send"),
+            (ToastKind::Error, "Couldn't send with LocalSend: LocalSend isn't installed"),
+            (ToastKind::Error, "Couldn't send with LocalSend"),
+        ]
+    );
+
+    // Empty invocation reports an error without spawning a task.
+    app.toasts.clear();
+    app.send_with_localsend(Vec::new());
+    assert!(app.localsend_pending.is_empty());
+    assert_eq!(app.toasts[0].kind, ToastKind::Error);
+    assert_eq!(app.toasts[0].text, "Couldn't send with LocalSend: Select at least one local file");
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
