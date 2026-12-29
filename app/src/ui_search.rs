@@ -311,18 +311,25 @@ impl SearchTab {
     }
     fn localsend_paths(&self) -> Option<Vec<PathBuf>> {
         if self.selected.is_empty() {
+            let entry = self.cursor_entry()?;
+            return crate::app::localsend_selection([entry.path.as_path()]);
+        }
+        if self.selected.len() > self.view.len()
+            || !crate::app::all_localsend_paths(self.selected.iter().map(PathBuf::as_path))
+        {
             return None;
         }
         let run = self.run.as_ref()?;
         let entries = run.results.lock().unwrap();
-        crate::app::localsend_selection(
+        let paths = crate::app::localsend_selection(
             self.view
                 .iter()
                 .filter_map(|&i| entries.get(i))
                 .filter(|e| self.selected.contains(&e.path))
                 .take(self.selected.len())
-                .map(|e| (e.path.as_path(), e.is_dir)),
-        )
+                .map(|e| e.path.as_path()),
+        )?;
+        (paths.len() == self.selected.len()).then_some(paths)
     }
     fn cursor_entry(&self) -> Option<Entry> {
         let entry = self
@@ -419,11 +426,11 @@ impl SearchUi {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Action {
     Open,
     ShowFolder,
-    SendWithLocalSend,
+    SendWithLocalSend(Option<PathBuf>),
     Copy,
     Cut,
     Trash,
@@ -610,18 +617,34 @@ impl App {
                 .or_else(|| paths.first().cloned());
             if !matches!(
                 action,
-                Action::Open | Action::ShowFolder | Action::SendWithLocalSend | Action::CopyPaths
+                Action::Open
+                    | Action::ShowFolder
+                    | Action::SendWithLocalSend(_)
+                    | Action::CopyPaths
             ) {
                 paths = fsx::outermost_paths(paths);
             }
             match action {
-                Action::SendWithLocalSend => match tab.localsend_paths() {
-                    Some(send_paths) => self.acts.push(Act::SendWithLocalSend(send_paths)),
-                    None => self.toast(
-                        crate::app::ToastKind::Error,
-                        "Couldn't send with LocalSend: Select local files only",
-                    ),
-                },
+                Action::SendWithLocalSend(clicked) => {
+                    let send_paths = match clicked.as_deref() {
+                        Some(path) => crate::app::localsend_selection([path]),
+                        None => tab.localsend_paths(),
+                    };
+                    match send_paths {
+                        Some(send_paths) => self.acts.push(Act::SendWithLocalSend(send_paths)),
+                        None => {
+                            let message = if clicked.is_none()
+                                && tab.selected.is_empty()
+                                && tab.cursor.is_none()
+                            {
+                                "Couldn't send with LocalSend: Select at least one local file or folder"
+                            } else {
+                                "Couldn't send with LocalSend: Select local files or folders only"
+                            };
+                            self.toast(crate::app::ToastKind::Error, message);
+                        }
+                    }
+                }
                 Action::Copy | Action::Cut => {
                     self.copy_paths_to_clipboard(paths, matches!(action, Action::Cut), ctx)
                 }
@@ -1078,9 +1101,9 @@ impl App {
                         ui.separator();
                         ui.add_space(4.0);
                     }
-                    for &(text, act) in group {
+                    for (text, act) in group {
                         if chip(ui, text, false, &pal).clicked() {
-                            *action = Some(act);
+                            *action = Some(act.clone());
                             ui.memory_mut(|m| m.request_focus(tab.table_id()));
                         }
                     }
@@ -1373,24 +1396,36 @@ impl App {
                                 ui.close();
                             }
                         }
-                        let localsend_count = if tab.selected.contains(&e.path) {
-                            if e.is_dir || !crate::app::is_local_file_path(&e.path) {
-                                None
-                            } else if tab.selected.len() == 1 {
-                                Some(1)
-                            } else {
-                                tab.localsend_paths().map(|p| p.len())
-                            }
-                        } else {
-                            tab.localsend_paths().map(|p| p.len())
-                        };
-                        if let Some(count) = localsend_count
-                            && ui
-                                .button(crate::app::localsend_menu_label(count))
-                                .clicked()
+                        let clicked_only =
+                            !tab.selected.contains(&e.path) || tab.selected.len() == 1;
+                        let localsend_count = if clicked_only {
+                            crate::app::is_local_file_path(&e.path).then_some(1)
+                        } else if tab.selected.len() <= tab.view.len()
+                            && crate::app::all_localsend_paths(
+                                tab.selected.iter().map(PathBuf::as_path),
+                            )
                         {
-                            *action = Some(Action::SendWithLocalSend);
-                            ui.close();
+                            Some(tab.selected.len())
+                        } else {
+                            None
+                        };
+                        if let Some(count) = localsend_count {
+                            let label = crate::app::localsend_menu_label(count);
+                            let mode = if self.st.vim_keys {
+                                crate::keymap::Mode::Normal
+                            } else {
+                                crate::keymap::Mode::Standard
+                            };
+                            let key_hint = self.keys.single_label(
+                                mode,
+                                crate::keymap::Command::SendWithLocalSend,
+                            );
+                            if crate::ui::menu_entry(ui, &label, key_hint).clicked() {
+                                *action = Some(Action::SendWithLocalSend(
+                                    clicked_only.then(|| e.path.clone()),
+                                ));
+                                ui.close();
+                            }
                         }
                         for (text, a) in [
                             ("Copy", Action::Copy),
@@ -1447,13 +1482,43 @@ impl App {
             if input.consume_key(Modifiers::COMMAND, Key::A)
                 && let Some(run) = &tab.run
             {
-                tab.selected = run
-                    .results
-                    .lock()
-                    .unwrap()
+                let entries = run.results.lock().unwrap();
+                tab.selected = tab
+                    .view
                     .iter()
+                    .filter_map(|&i| entries.get(i))
                     .map(|e| e.path.clone())
                     .collect();
+            }
+            let mode = if self.st.vim_keys {
+                crate::keymap::Mode::Normal
+            } else {
+                crate::keymap::Mode::Standard
+            };
+            let mut trigger_localsend = false;
+            input.events.retain(|event| {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } = event
+                    && self.keys.single_command(
+                        mode,
+                        crate::keymap::Chord::new(*key, *modifiers),
+                        crate::keymap::Command::SendWithLocalSend,
+                    )
+                {
+                    if !*repeat {
+                        trigger_localsend = true;
+                    }
+                    return false;
+                }
+                true
+            });
+            if trigger_localsend {
+                *action = Some(Action::SendWithLocalSend(None));
             }
             for (key, a) in [(Key::C, Action::Copy), (Key::X, Action::Cut)] {
                 if input.consume_key(Modifiers::COMMAND, key) && !tab.selected.is_empty() {

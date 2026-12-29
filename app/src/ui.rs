@@ -629,6 +629,21 @@ impl App {
                 #[cfg(target_os = "linux")]
                 if let Some(e) = self.cursor_entry(i) { self.acts.push(Act::Properties(e.path.clone())); }
             }
+            Command::SendWithLocalSend => {
+                if let Some(paths) = self.localsend_paths_for_pane(i) {
+                    self.acts.push(Act::SendWithLocalSend(paths));
+                } else {
+                    let message = if !is_computer(self.panes[i].path())
+                        && self.panes[i].selected.is_empty()
+                        && self.cursor_entry(i).is_none()
+                    {
+                        "Couldn't send with LocalSend: Select at least one local file or folder"
+                    } else {
+                        "Couldn't send with LocalSend: Select local files or folders only"
+                    };
+                    self.toast(ToastKind::Error, message);
+                }
+            }
             Command::Open => {
                 if let Some(e) = self.cursor_entry(i) {
                     let p = e.path.clone();
@@ -756,6 +771,22 @@ impl App {
             Command::Palette => self.open_palette(crate::palette::Mode::Places),
             Command::PaletteCommands => self.open_palette(crate::palette::Mode::Commands),
         }
+    }
+
+    /// Eligible LocalSend paths for pane `i`: all selected items in view order, or the
+    /// cursor item when nothing is selected. Returns `None` in "This PC", when empty,
+    /// when any item is non-local/root, or when the selection is only partially in view.
+    pub(crate) fn localsend_paths_for_pane(&self, i: usize) -> Option<Vec<PathBuf>> {
+        let pane = &self.panes[i];
+        if is_computer(pane.path()) {
+            return None;
+        }
+        let entries = self.pane_entries(i)?;
+        if !pane.selected.is_empty() {
+            return crate::ui_list::pane_localsend_paths(pane, entries);
+        }
+        let entry = self.cursor_entry(i)?;
+        crate::app::localsend_selection([entry.path.as_path()])
     }
 
     fn tree_right(&mut self, i: usize, page: usize) {

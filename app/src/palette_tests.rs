@@ -516,3 +516,91 @@ fn with_the_index_off_only_the_folder_in_view_is_searched() {
     assert!(palette(&app).titles().is_empty(), "{:?}", palette(&app).titles());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn localsend_shortcut_and_palette_act_on_selection_or_cursor_only() {
+    use crate::app::{Act, ToastKind, computer};
+    use crate::keymap::{Command, Layer, parse_keys};
+
+    let (ctx, mut app, root) = palette_app("palette_localsend");
+    let file = root.join("clip.mp4");
+    let folder = root.join("dir00");
+    std::fs::write(&file, b"video").unwrap();
+    app.panes[0].tab().path = root.clone();
+    wait_for_rows(&ctx, &mut app, 31);
+
+    // Command palette lists "Send with LocalSend" with its current shortcut badge.
+    ctrl_shift_p(&ctx, &mut app);
+    word(&ctx, &mut app, "localsend");
+    assert_eq!(palette(&app).titles()[0], "Send with LocalSend");
+    assert!(paints_text(&ctx, &mut app, "Ctrl+Shift+S"));
+    key(&ctx, &mut app, Key::Escape, Modifiers::NONE);
+
+    // Mixed file + folder selection -> emits Act::SendWithLocalSend in view order without real sends.
+    app.acts.clear();
+    app.panes[0].selected = [file.clone(), folder.clone()].into_iter().collect();
+    app.run_command(0, Command::SendWithLocalSend, false, None, false, 10);
+    assert!(matches!(
+        app.acts.pop(),
+        Some(Act::SendWithLocalSend(paths)) if paths == vec![folder.clone(), file.clone()]
+    ));
+
+    // Empty selection falls back to cursor entry (folder or file).
+    app.panes[0].selected.clear();
+    let folder_row = app.panes[0]
+        .view
+        .iter()
+        .position(|&k| app.pane_entries(0).unwrap()[k].path == folder)
+        .expect("folder in view");
+    app.panes[0].cursor = Some(folder_row);
+    app.run_command(0, Command::SendWithLocalSend, false, None, false, 10);
+    assert!(matches!(
+        app.acts.pop(),
+        Some(Act::SendWithLocalSend(paths)) if paths == vec![folder.clone()]
+    ));
+
+    // Empty folder (no selection, no cursor) refuses to send the directory or root.
+    let empty_dir = root.join("empty_localsend");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    app.navigate(0, empty_dir.clone(), None);
+    settle(&ctx, &mut app);
+    app.panes[0].selected.clear();
+    app.panes[0].cursor = None;
+    app.acts.clear();
+    app.toasts.clear();
+    app.run_command(0, Command::SendWithLocalSend, false, None, false, 10);
+    assert!(app.acts.is_empty(), "must never send current directory or root when nothing is chosen");
+    assert_eq!(app.toasts.last().map(|t| t.kind), Some(ToastKind::Error));
+
+    // "This PC" virtual root never sends drives/volumes.
+    app.navigate(0, computer(), None);
+    settle(&ctx, &mut app);
+    app.acts.clear();
+    app.toasts.clear();
+    app.run_command(0, Command::SendWithLocalSend, false, None, false, 10);
+    assert!(app.acts.is_empty(), "must never send from This PC");
+    assert_eq!(app.toasts.last().map(|t| t.kind), Some(ToastKind::Error));
+
+    // Back to local folder: partial selection (path missing from view) is rejected.
+    app.navigate(0, root.clone(), None);
+    wait_for_rows(&ctx, &mut app, 31);
+    app.panes[0].selected = [file.clone(), root.join("missing.bin")].into_iter().collect();
+    app.acts.clear();
+    app.run_command(0, Command::SendWithLocalSend, false, None, false, 10);
+    assert!(app.acts.is_empty(), "must not send a partial selection");
+
+    // Rebinding shortcut updates the command palette badge.
+    app.st.keymap.set_keys(
+        Layer::Standard,
+        Command::SendWithLocalSend.info(),
+        &[parse_keys("alt+l").unwrap()],
+    );
+    app.keymap_changed();
+    ctrl_shift_p(&ctx, &mut app);
+    word(&ctx, &mut app, "localsend");
+    assert_eq!(palette(&app).titles()[0], "Send with LocalSend");
+    assert!(paints_text(&ctx, &mut app, "Alt+L"));
+    key(&ctx, &mut app, Key::Escape, Modifiers::NONE);
+
+    std::fs::remove_dir_all(root).unwrap();
+}

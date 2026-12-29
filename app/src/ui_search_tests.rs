@@ -345,7 +345,7 @@ fn search_preview_uses_its_own_loader_and_never_replaces_the_main_preview() {
 }
 
 #[test]
-fn search_localsend_selection_follows_sort_order_and_rejects_folders() {
+fn search_localsend_selection_follows_sort_order_and_allows_folders() {
     let root = std::env::temp_dir();
     let mut tab = SearchTab::new(0, root.clone(), false);
     let movie = Entry::named(root.join("movie.mp4"), "movie.mp4".into(), false, fsx::Kind::Video);
@@ -369,20 +369,231 @@ fn search_localsend_selection_follows_sort_order_and_rejects_folders() {
 
     assert_eq!(tab.localsend_paths(), None);
 
+    // Cursor fallback when nothing is selected.
+    tab.cursor = Some(folder.path.clone());
+    tab.cursor_index = Some(1);
+    assert_eq!(tab.localsend_paths(), Some(vec![folder.path.clone()]));
+    tab.cursor = None;
+    tab.cursor_index = None;
+
     tab.selected = [movie.path.clone()].into_iter().collect();
     assert_eq!(tab.localsend_paths(), Some(vec![movie.path.clone()]));
 
-    tab.selected = [movie.path.clone(), notes.path.clone()].into_iter().collect();
-    assert_eq!(tab.localsend_paths(), Some(vec![movie.path.clone(), notes.path.clone()]));
+    tab.selected = [folder.path.clone()].into_iter().collect();
+    assert_eq!(tab.localsend_paths(), Some(vec![folder.path.clone()]));
+
+    tab.selected = [movie.path.clone(), folder.path.clone(), notes.path.clone()]
+        .into_iter()
+        .collect();
+    assert_eq!(
+        tab.localsend_paths(),
+        Some(vec![movie.path.clone(), notes.path.clone(), folder.path.clone()])
+    );
 
     tab.ascending = false;
     tab.sort_dirty = true;
     tab.collect();
-    assert_eq!(tab.localsend_paths(), Some(vec![notes.path.clone(), movie.path.clone()]));
+    assert_eq!(
+        tab.localsend_paths(),
+        Some(vec![folder.path.clone(), notes.path.clone(), movie.path.clone()])
+    );
 
-    tab.selected = [folder.path.clone()].into_iter().collect();
+    // Partial selection (a selected path missing from tab.view) is rejected.
+    tab.selected = [movie.path.clone(), root.join("missing.txt")]
+        .into_iter()
+        .collect();
     assert_eq!(tab.localsend_paths(), None);
 
-    tab.selected = [movie.path.clone(), folder.path.clone()].into_iter().collect();
+    // Virtual / root paths in selection are rejected without partial send.
+    tab.selected = [movie.path.clone(), crate::app::computer()]
+        .into_iter()
+        .collect();
     assert_eq!(tab.localsend_paths(), None);
+}
+
+#[test]
+fn search_localsend_context_menu_and_shortcut_preserve_clicked_vs_selected() {
+    use crate::keymap::{Command, Layer, parse_keys};
+
+    let root = std::env::temp_dir();
+    let movie = Entry::named(root.join("movie.mp4"), "movie.mp4".into(), false, fsx::Kind::Video);
+    let notes = Entry::named(root.join("notes.txt"), "notes.txt".into(), false, fsx::Kind::Text);
+    let folder = Entry::named(root.join("videos"), "videos".into(), true, fsx::Kind::Folder);
+
+    let mut search_tab = SearchTab::new(0, root.clone(), false);
+    search_tab.run = Some(Search {
+        results: Arc::new(Mutex::new(vec![notes.clone(), folder.clone(), movie.clone()])),
+        done: Arc::new(AtomicBool::new(true)),
+        cancel: Arc::new(AtomicBool::new(false)),
+        scanned: Arc::new(AtomicUsize::new(3)),
+        progress: Arc::new(Mutex::new(search::Progress {
+            outcome: Outcome::Complete,
+            ..Default::default()
+        })),
+    });
+    search_tab.summary = "Mixed".into();
+    search_tab.focus = false;
+    search_tab.sort = Column::Name;
+    search_tab.ascending = true;
+    search_tab.sort_dirty = true;
+    search_tab.collect();
+
+    let (mut app, ctx) = app();
+    app.search = Some(SearchUi {
+        tabs: vec![search_tab],
+        active: 0,
+        next_id: 1,
+        layer: None,
+        keyboard_active: false,
+    });
+
+    let run_search = |ctx: &egui::Context,
+                      app: &mut App,
+                      mut events: Vec<Event>,
+                      modifiers: Modifiers|
+     -> egui::FullOutput {
+        events.insert(0, Event::ModifiersChanged(modifiers));
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| app.search_window(ui.ctx()),
+        );
+        out.textures_delta.clear();
+        out
+    };
+    let find_text = |out: &egui::FullOutput, needle: &str| -> Option<Pos2> {
+        out.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.job.text == needle => {
+                Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+            }
+            _ => None,
+        })
+    };
+    let locate = |ctx: &egui::Context, app: &mut App, needle: &str| -> Pos2 {
+        for _ in 0..5 {
+            let out = run_search(ctx, app, vec![], Modifiers::NONE);
+            if let Some(pos) = find_text(&out, needle) {
+                return pos;
+            }
+        }
+        panic!("{needle} is visible");
+    };
+    let right_click = |ctx: &egui::Context, app: &mut App, at: Pos2| {
+        run_search(ctx, app, vec![Event::PointerMoved(at)], Modifiers::NONE);
+        for pressed in [true, false] {
+            run_search(
+                ctx,
+                app,
+                vec![Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+                Modifiers::NONE,
+            );
+        }
+    };
+    let left_click = |ctx: &egui::Context, app: &mut App, at: Pos2| {
+        run_search(ctx, app, vec![Event::PointerMoved(at)], Modifiers::NONE);
+        for pressed in [true, false] {
+            run_search(
+                ctx,
+                app,
+                vec![Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+                Modifiers::NONE,
+            );
+        }
+    };
+
+    // Mixed selection (movie + folder): right-clicking inside selection offers 2 items and sends both in sort order.
+    app.search.as_mut().unwrap().tabs[0].selected =
+        [movie.path.clone(), folder.path.clone()].into_iter().collect();
+    let movie_pos = locate(&ctx, &mut app, "movie.mp4");
+    right_click(&ctx, &mut app, movie_pos);
+    let menu_pos = locate(&ctx, &mut app, "Send 2 items with LocalSend");
+    left_click(&ctx, &mut app, menu_pos);
+    assert!(matches!(
+        app.acts.pop(),
+        Some(Act::SendWithLocalSend(paths)) if paths == vec![movie.path.clone(), folder.path.clone()]
+    ));
+
+    // Right-clicking an unselected folder preserves clicked semantics (sends only that folder).
+    app.search.as_mut().unwrap().tabs[0].selected =
+        [movie.path.clone(), notes.path.clone()].into_iter().collect();
+    let folder_pos = locate(&ctx, &mut app, "videos");
+    right_click(&ctx, &mut app, folder_pos);
+    let menu_pos = locate(&ctx, &mut app, "Send with LocalSend");
+    left_click(&ctx, &mut app, menu_pos);
+    assert!(matches!(
+        app.acts.pop(),
+        Some(Act::SendWithLocalSend(paths)) if paths == vec![folder.path.clone()]
+    ));
+
+    // Keyboard shortcut (default Ctrl+Shift+S) triggers Act::SendWithLocalSend on search selection.
+    let notes_pos = locate(&ctx, &mut app, "notes.txt");
+    left_click(&ctx, &mut app, notes_pos);
+    app.search.as_mut().unwrap().tabs[0].selected =
+        [notes.path.clone(), folder.path.clone()].into_iter().collect();
+    run_search(
+        &ctx,
+        &mut app,
+        vec![Event::Key {
+            key: Key::S,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+        }],
+        Modifiers::COMMAND | Modifiers::SHIFT,
+    );
+    assert!(matches!(
+        app.acts.pop(),
+        Some(Act::SendWithLocalSend(paths)) if paths == vec![notes.path.clone(), folder.path.clone()]
+    ));
+
+    // Rebinding the shortcut takes effect in Search too.
+    app.st.keymap.set_keys(
+        Layer::Standard,
+        Command::SendWithLocalSend.info(),
+        &[parse_keys("alt+l").unwrap()],
+    );
+    app.keymap_changed();
+    run_search(
+        &ctx,
+        &mut app,
+        vec![Event::Key {
+            key: Key::S,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+        }],
+        Modifiers::COMMAND | Modifiers::SHIFT,
+    );
+    assert!(app.acts.is_empty(), "old shortcut no longer triggers");
+    run_search(
+        &ctx,
+        &mut app,
+        vec![Event::Key {
+            key: Key::L,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::ALT,
+        }],
+        Modifiers::ALT,
+    );
+    assert!(matches!(
+        app.acts.pop(),
+        Some(Act::SendWithLocalSend(paths)) if paths == vec![notes.path.clone(), folder.path.clone()]
+    ));
 }

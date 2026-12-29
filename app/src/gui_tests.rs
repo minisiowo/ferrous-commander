@@ -3220,7 +3220,10 @@ fn the_theme_button_lists_the_themes_to_choose_from() {
 
 #[test]
 fn localsend_selection_allows_local_files_including_movies() {
-    use crate::app::{computer, is_local_file_path, localsend_menu_label, localsend_selection};
+    use crate::app::{
+        all_localsend_paths, computer, is_local_file_path, localsend_menu_label,
+        localsend_selection,
+    };
 
     let root = std::env::temp_dir().join(format!("fc_localsend_sel_{}", std::process::id()));
     let folder = root.join("videos");
@@ -3229,12 +3232,15 @@ fn localsend_selection_allows_local_files_including_movies() {
     let notes = root.join("notes.txt");
 
     assert!(is_local_file_path(&movie));
+    assert!(is_local_file_path(&folder));
     assert!(!is_local_file_path(&computer()));
     assert!(!is_local_file_path(std::path::Path::new("relative/movie.mp4")));
+    assert!(!is_local_file_path(&root.join("..")));
     #[cfg(target_os = "linux")]
     {
         assert!(!is_local_file_path(std::path::Path::new("/")));
         if let Some(gvfs_root) = crate::gvfs::root() {
+            assert!(!is_local_file_path(&gvfs_root));
             assert!(!is_local_file_path(&gvfs_root.join("smb-share:server=nas,share=media/movie.mp4")));
             assert!(!is_local_file_path(&gvfs_root.join("mtp:host=Phone/DCIM/movie.mp4")));
         }
@@ -3242,24 +3248,29 @@ fn localsend_selection_allows_local_files_including_movies() {
     #[cfg(windows)]
     {
         assert!(!is_local_file_path(std::path::Path::new(r"C:\")));
+        assert!(!is_local_file_path(std::path::Path::new(r"\\?\C:\")));
         assert!(!is_local_file_path(std::path::Path::new(r"\\server\share\movie.mp4")));
         assert!(!is_local_file_path(std::path::Path::new(r"\\?\UNC\server\share\movie.mp4")));
+        assert!(!is_local_file_path(std::path::Path::new(r"\\.\PhysicalDrive0\x")));
     }
 
+    assert!(!all_localsend_paths([]));
     assert_eq!(localsend_selection([]), None);
-    assert_eq!(localsend_selection([(movie.as_path(), false)]), Some(vec![movie.clone()]));
+    assert!(all_localsend_paths([movie.as_path()]));
+    assert_eq!(localsend_selection([movie.as_path()]), Some(vec![movie.clone()]));
+    assert_eq!(localsend_selection([folder.as_path()]), Some(vec![folder.clone()]));
     assert_eq!(
-        localsend_selection([(notes.as_path(), false), (clip.as_path(), false), (movie.as_path(), false)]),
-        Some(vec![notes.clone(), clip.clone(), movie.clone()]),
-        "selection order must be preserved"
+        localsend_selection([notes.as_path(), folder.as_path(), clip.as_path(), movie.as_path()]),
+        Some(vec![notes.clone(), folder.clone(), clip.clone(), movie.clone()]),
+        "selection order must be preserved for files and folders"
     );
-    assert_eq!(localsend_selection([(folder.as_path(), true)]), None);
-    assert_eq!(localsend_selection([(movie.as_path(), false), (folder.as_path(), true)]), None);
-    assert_eq!(localsend_selection([(computer().as_path(), false)]), None);
+    assert!(!all_localsend_paths([movie.as_path(), computer().as_path()]));
+    assert_eq!(localsend_selection([computer().as_path()]), None);
+    assert_eq!(localsend_selection([movie.as_path(), computer().as_path()]), None);
 
     assert_eq!(localsend_menu_label(1), "Send with LocalSend");
-    assert_eq!(localsend_menu_label(2), "Send 2 files with LocalSend");
-    assert_eq!(localsend_menu_label(3), "Send 3 files with LocalSend");
+    assert_eq!(localsend_menu_label(2), "Send 2 items with LocalSend");
+    assert_eq!(localsend_menu_label(3), "Send 3 items with LocalSend");
 }
 
 #[test]
@@ -3334,6 +3345,7 @@ fn localsend_context_menu_and_result_toasts() {
     right_click(&ctx, &mut app, movie_pos);
     let out = snapshot(&ctx, &mut app);
     assert!(find_text(&out, "Send with LocalSend").is_some(), "single movie offers LocalSend");
+    assert!(find_text(&out, "Ctrl+Shift+S").is_some(), "context menu shows shortcut hint");
     close_menu(&ctx, &mut app);
 
     // Multiple selected local files (movie + text).
@@ -3342,7 +3354,7 @@ fn localsend_context_menu_and_result_toasts() {
     let movie_pos = find_text(&out, "movie.mp4").expect("movie row is visible");
     right_click(&ctx, &mut app, movie_pos);
     let out = snapshot(&ctx, &mut app);
-    assert!(find_text(&out, "Send 2 files with LocalSend").is_some(), "multi-file selection shows count");
+    assert!(find_text(&out, "Send 2 items with LocalSend").is_some(), "multi-file selection shows item count");
     close_menu(&ctx, &mut app);
 
     // Mixed file + folder selection.
@@ -3351,7 +3363,16 @@ fn localsend_context_menu_and_result_toasts() {
     let movie_pos = find_text(&out, "movie.mp4").expect("movie row is visible");
     right_click(&ctx, &mut app, movie_pos);
     let out = snapshot(&ctx, &mut app);
-    assert!(!has_localsend(&out), "mixed file and folder selection hides LocalSend");
+    assert!(find_text(&out, "Send 2 items with LocalSend").is_some(), "mixed file and folder selection offers LocalSend");
+    close_menu(&ctx, &mut app);
+
+    // Right-clicking an unselected row preserves clicked semantics (single item, not the prior selection).
+    app.panes[0].selected = [movie.clone(), folder.clone()].into_iter().collect();
+    let out = snapshot(&ctx, &mut app);
+    let notes_pos = find_text(&out, "notes.txt").expect("notes row is visible");
+    right_click(&ctx, &mut app, notes_pos);
+    let out = snapshot(&ctx, &mut app);
+    assert!(find_text(&out, "Send with LocalSend").is_some(), "unselected row right-click offers single LocalSend");
     close_menu(&ctx, &mut app);
 
     // Single folder.
@@ -3360,32 +3381,48 @@ fn localsend_context_menu_and_result_toasts() {
     let folder_pos = find_text(&out, "folder").expect("folder row is visible");
     right_click(&ctx, &mut app, folder_pos);
     let out = snapshot(&ctx, &mut app);
-    assert!(!has_localsend(&out), "folder selection hides LocalSend");
+    assert!(find_text(&out, "Send with LocalSend").is_some(), "folder selection offers LocalSend");
     close_menu(&ctx, &mut app);
 
-    // Re-selecting multiple files after mixed/folder selection restores LocalSend.
+    // Selection containing a virtual root hides LocalSend (no partial send).
+    app.panes[0].selected = [movie.clone(), crate::app::computer()].into_iter().collect();
+    let out = snapshot(&ctx, &mut app);
+    let movie_pos = find_text(&out, "movie.mp4").expect("movie row is visible");
+    right_click(&ctx, &mut app, movie_pos);
+    let out = snapshot(&ctx, &mut app);
+    assert!(!has_localsend(&out), "virtual path in selection hides LocalSend");
+    close_menu(&ctx, &mut app);
+
+    // Re-selecting multiple files after invalid selection restores LocalSend.
     app.panes[0].selected = [movie.clone(), notes.clone()].into_iter().collect();
     let out = snapshot(&ctx, &mut app);
     let movie_pos = find_text(&out, "movie.mp4").expect("movie row is visible");
     right_click(&ctx, &mut app, movie_pos);
     let out = snapshot(&ctx, &mut app);
-    assert!(find_text(&out, "Send 2 files with LocalSend").is_some(), "re-selected files restore LocalSend");
+    assert!(find_text(&out, "Send 2 items with LocalSend").is_some(), "re-selected items restore LocalSend");
     close_menu(&ctx, &mut app);
 
-    // Result handling via pending task queue (without invoking the real LocalSend binary).
+    // Result handling via pending lookup queue (without invoking the real LocalSend binary).
     app.toasts.clear();
-    app.localsend_pending.push((vec![movie.clone()], Task::done(Ok(()))));
-    app.localsend_pending.push((vec![movie.clone(), notes.clone()], Task::done(Ok(()))));
-    app.localsend_pending.push((vec![movie.clone()], Task::done(Err("LocalSend isn't installed".into()))));
-    app.localsend_pending.push((vec![movie.clone()], Task::done(Err(String::new()))));
-    frame(&ctx, &mut app, vec![], Modifiers::NONE);
-    assert!(app.localsend_pending.is_empty());
+    for (paths, result) in [
+        (vec![movie.clone()], Ok(())),
+        (vec![movie.clone(), notes.clone()], Ok(())),
+        (vec![movie.clone()], Err("LocalSend isn't installed".into())),
+        (vec![movie.clone()], Err(String::new())),
+    ] {
+        app.localsend_lookup_pending = Some((
+            paths,
+            Task::done(crate::app::LocalSendLookup::Standard(result)),
+        ));
+        frame(&ctx, &mut app, vec![], Modifiers::NONE);
+        assert!(app.localsend_lookup_pending.is_none());
+    }
     let seen: Vec<(ToastKind, &str)> = app.toasts.iter().map(|t| (t.kind, t.text.as_str())).collect();
     assert_eq!(
         seen,
         vec![
             (ToastKind::Info, "Opened movie.mp4 in LocalSend. Choose a device to send"),
-            (ToastKind::Info, "Opened 2 files in LocalSend. Choose a device to send"),
+            (ToastKind::Info, "Opened 2 items in LocalSend. Choose a device to send"),
             (ToastKind::Error, "Couldn't send with LocalSend: LocalSend isn't installed"),
             (ToastKind::Error, "Couldn't send with LocalSend"),
         ]
@@ -3394,61 +3431,286 @@ fn localsend_context_menu_and_result_toasts() {
     // Empty invocation reports an error without spawning a task.
     app.toasts.clear();
     app.send_with_localsend(Vec::new());
-    assert!(app.localsend_pending.is_empty());
+    assert!(app.localsend_lookup_pending.is_none());
     assert_eq!(app.toasts[0].kind, ToastKind::Error);
-    assert_eq!(app.toasts[0].text, "Couldn't send with LocalSend: Select at least one local file");
+    assert_eq!(app.toasts[0].text, "Couldn't send with LocalSend: Select at least one local item");
 
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[derive(Default)]
+struct MockLocalSendState {
+    devices_calls: Vec<bool>,
+    devices_results: std::collections::VecDeque<Result<Option<crate::localsend::Discovery>, String>>,
+    validate_calls: Vec<Vec<std::path::PathBuf>>,
+    validate_result: Option<Result<(), String>>,
+    send_calls: Vec<(Vec<std::path::PathBuf>, String)>,
+    send_results: std::collections::VecDeque<Result<crate::localsend::Transfer, String>>,
+    transfer_calls: Vec<String>,
+    transfer_results: std::collections::VecDeque<Result<crate::localsend::Transfer, String>>,
+    cancel_calls: Vec<String>,
+    cancel_results: std::collections::VecDeque<Result<(), String>>,
+    standard_calls: Vec<Vec<std::path::PathBuf>>,
+    standard_result: Option<Result<(), String>>,
+}
+
+#[derive(Default)]
+struct MockLocalSend {
+    state: std::sync::Mutex<MockLocalSendState>,
+}
+
+impl MockLocalSend {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::default())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, MockLocalSendState> {
+        self.state.lock().unwrap()
+    }
+}
+
+impl crate::app::LocalSendBackend for MockLocalSend {
+    fn omarchy_devices(&self, refresh: bool) -> Result<Option<crate::localsend::Discovery>, String> {
+        let mut s = self.lock();
+        s.devices_calls.push(refresh);
+        s.devices_results
+            .pop_front()
+            .unwrap_or_else(|| Ok(Some(crate::localsend::Discovery { devices: Vec::new(), refreshing: false })))
+    }
+
+    fn omarchy_validate(&self, paths: &[std::path::PathBuf]) -> Result<(), String> {
+        let mut s = self.lock();
+        s.validate_calls.push(paths.to_vec());
+        s.validate_result.clone().unwrap_or(Ok(()))
+    }
+
+    fn omarchy_send(
+        &self,
+        paths: &[std::path::PathBuf],
+        fingerprint: &str,
+    ) -> Result<crate::localsend::Transfer, String> {
+        let mut s = self.lock();
+        s.send_calls.push((paths.to_vec(), fingerprint.to_string()));
+        s.send_results.pop_front().unwrap_or_else(|| {
+            Ok(crate::localsend::Transfer {
+                id: format!("tx-{}", s.send_calls.len()),
+                state: "preparing".into(),
+                completed: 0,
+                total: 0,
+                error: None,
+            })
+        })
+    }
+
+    fn omarchy_transfer(&self, id: &str) -> Result<crate::localsend::Transfer, String> {
+        let mut s = self.lock();
+        s.transfer_calls.push(id.to_string());
+        s.transfer_results.pop_front().unwrap_or_else(|| {
+            Ok(crate::localsend::Transfer {
+                id: id.to_string(),
+                state: "completed".into(),
+                completed: 100,
+                total: 100,
+                error: None,
+            })
+        })
+    }
+
+    fn omarchy_cancel(&self, id: &str) -> Result<(), String> {
+        let mut s = self.lock();
+        s.cancel_calls.push(id.to_string());
+        s.cancel_results.pop_front().unwrap_or(Ok(()))
+    }
+
+    fn standard_send(&self, paths: &[std::path::PathBuf]) -> Result<(), String> {
+        let mut s = self.lock();
+        s.standard_calls.push(paths.to_vec());
+        s.standard_result.clone().unwrap_or(Ok(()))
+    }
+}
+
+fn mock_device(alias: &str, fp: &str, address: &str, model: &str, kind: &str) -> crate::localsend::Device {
+    crate::localsend::Device {
+        alias: alias.into(),
+        fingerprint: fp.into(),
+        address: address.into(),
+        model: model.into(),
+        kind: kind.into(),
+    }
+}
+
+fn wait_until(ctx: &egui::Context, app: &mut App, mut done: impl FnMut(&App) -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !done(app) {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for background task");
+        frame(ctx, app, vec![], Modifiers::NONE);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn localsend_omarchy_lookup_and_request_toasts() {
-    use crate::app::{LocalSendLookup, ToastKind};
+    use crate::app::{LocalSendLookup, Notice, ToastKind, run_localsend_lookup};
     use crate::background::Task;
-    use crate::localsend::Device;
+    use crate::localsend::Discovery;
 
     let movie = std::path::PathBuf::from("/tmp/fc_mock_movie.mp4");
     let notes = std::path::PathBuf::from("/tmp/fc_mock_notes.txt");
-    let pixel = Device {
-        alias: "Pixel 8".into(),
-        fingerprint: "fp-pixel".into(),
-        address: "192.168.1.42".into(),
-    };
+    let pixel = mock_device("Pixel 8", "fp-pixel", "192.168.1.42", "Google Pixel 8", "mobile");
 
+    // 1. Worker lookup: absent daemon falls back to standard GUI without calling validate or refresh.
+    let mock = MockLocalSend::new();
+    mock.lock().devices_results.push_back(Ok(None));
+    let out = run_localsend_lookup(&*mock, std::slice::from_ref(&movie));
+    assert!(matches!(out, LocalSendLookup::Standard(Ok(()))));
+    assert_eq!(mock.lock().devices_calls, vec![false]);
+    assert!(mock.lock().validate_calls.is_empty());
+    assert_eq!(mock.lock().standard_calls, vec![vec![movie.clone()]]);
+
+    // 2. Worker lookup: active daemon validates early before opening picker or triggering refresh,
+    //    and never falls back to the standard GUI on validation failure.
+    let mock = MockLocalSend::new();
+    mock.lock().devices_results.push_back(Ok(Some(Discovery {
+        devices: vec![pixel.clone()],
+        refreshing: false,
+    })));
+    mock.lock().validate_result = Some(Err("Cannot send symlink".into()));
+    let out = run_localsend_lookup(&*mock, std::slice::from_ref(&movie));
+    assert!(matches!(out, LocalSendLookup::Error(ref e) if e == "Cannot send symlink"));
+    assert_eq!(mock.lock().devices_calls, vec![false]);
+    assert_eq!(mock.lock().validate_calls.len(), 1);
+    assert!(mock.lock().standard_calls.is_empty());
+
+    // 3. Worker lookup: active idle daemon triggers auto-discovery (`refresh: true`) on opening.
+    let mock = MockLocalSend::new();
+    mock.lock().devices_results.push_back(Ok(Some(Discovery {
+        devices: Vec::new(),
+        refreshing: false,
+    })));
+    mock.lock().devices_results.push_back(Ok(Some(Discovery {
+        devices: vec![pixel.clone()],
+        refreshing: true,
+    })));
+    let out = run_localsend_lookup(&*mock, std::slice::from_ref(&movie));
+    match out {
+        LocalSendLookup::Discovery(d) => {
+            assert_eq!(d.devices, vec![pixel.clone()]);
+            assert!(d.refreshing);
+        }
+        _ => panic!("expected Discovery outcome"),
+    }
+    assert_eq!(mock.lock().devices_calls, vec![false, true]);
+    assert!(mock.lock().standard_calls.is_empty());
+
+    // 4. Worker lookup: if daemon is already refreshing, reuse snapshot without redundant refresh.
+    let mock = MockLocalSend::new();
+    mock.lock().devices_results.push_back(Ok(Some(Discovery {
+        devices: vec![pixel.clone()],
+        refreshing: true,
+    })));
+    let out = run_localsend_lookup(&*mock, std::slice::from_ref(&movie));
+    assert!(matches!(out, LocalSendLookup::Discovery(ref d) if d.refreshing));
+    assert_eq!(mock.lock().devices_calls, vec![false]);
+
+    // 5. Worker lookup: RPC error never falls back to standard GUI.
+    let mock = MockLocalSend::new();
+    mock.lock().devices_results.push_back(Err("socket permission denied".into()));
+    let out = run_localsend_lookup(&*mock, std::slice::from_ref(&movie));
+    assert!(matches!(out, LocalSendLookup::Error(ref e) if e == "socket permission denied"));
+    assert!(mock.lock().standard_calls.is_empty());
+
+    // 6. App lookup handling: opens chooser, focuses ROOT viewport, and prevents races/overlaps.
     let ctx = egui::Context::default();
     let mut app = App::new(Some(std::env::temp_dir().join("unused_ls_lookup.png")));
+    let mock = MockLocalSend::new();
+    app.set_localsend_backend(mock.clone());
 
-    // Ok(Some(devices)) opens the chooser without emitting a toast.
-    app.localsend_lookup_pending.push((
+    app.localsend_lookup_pending = Some((
         vec![movie.clone()],
-        Task::done(LocalSendLookup::Devices(vec![pixel.clone()])),
+        Task::done(LocalSendLookup::Discovery(Discovery {
+            devices: vec![pixel.clone()],
+            refreshing: true,
+        })),
     ));
-    frame(&ctx, &mut app, vec![], Modifiers::NONE);
-    assert!(app.localsend_lookup_pending.is_empty());
+    let mut out = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 750.0))),
+            ..Default::default()
+        },
+        |ui| app.draw(ui),
+    );
+    out.textures_delta.clear();
+    assert!(app.localsend_lookup_pending.is_none());
     assert!(app.toasts.is_empty());
-    let chooser = app.localsend_chooser.as_ref().expect("chooser opens for Some(devices)");
+    let chooser = app.localsend_chooser.as_ref().expect("chooser opens for Discovery");
     assert_eq!(chooser.paths, vec![movie.clone()]);
     assert_eq!(chooser.devices, vec![pixel.clone()]);
+    assert!(chooser.is_scanning());
+    let focused_root = out
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Focus));
+    assert!(focused_root, "opening chooser must focus ROOT viewport (e.g. from search)");
+
+    // Triggering send_with_localsend while chooser is already open does not spawn an overlapping lookup.
+    app.send_with_localsend(vec![notes.clone()]);
+    assert!(app.localsend_lookup_pending.is_none());
+    assert_eq!(app.localsend_chooser.as_ref().unwrap().paths, vec![movie.clone()]);
 
     // Ok(Some(empty)) also opens the chooser (never falls back to GUI).
     app.localsend_chooser = None;
-    app.localsend_lookup_pending.push((
+    app.localsend_lookup_pending = Some((
         vec![movie.clone()],
-        Task::done(LocalSendLookup::Devices(Vec::new())),
+        Task::done(LocalSendLookup::Discovery(Discovery {
+            devices: Vec::new(),
+            refreshing: false,
+        })),
     ));
     frame(&ctx, &mut app, vec![], Modifiers::NONE);
-    let chooser = app.localsend_chooser.as_ref().expect("chooser opens for Some(empty)");
+    let chooser = app.localsend_chooser.as_ref().expect("chooser opens for empty discovery");
     assert!(chooser.devices.is_empty());
-    assert!(app.toasts.is_empty());
+    assert!(!chooser.is_scanning());
 
-    // Error lookup reports error toast without opening chooser or falling back.
+    // Prevent dialog race: a lookup finishing while a modal notice is open must not open chooser on top.
     app.localsend_chooser = None;
-    app.localsend_lookup_pending.push((
+    app.notices.push(Notice::Problems {
+        title: "Notice".into(),
+        lines: vec!["Busy".into()],
+    });
+    app.localsend_lookup_pending = Some((
+        vec![movie.clone()],
+        Task::done(LocalSendLookup::Discovery(Discovery {
+            devices: vec![pixel.clone()],
+            refreshing: false,
+        })),
+    ));
+    frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    assert!(app.localsend_chooser.is_none(), "chooser must not open over an active modal notice");
+    // Starting a new lookup while modal notice is open is also blocked.
+    app.send_with_localsend(vec![movie.clone()]);
+    assert!(app.localsend_lookup_pending.is_none());
+    app.notices.clear();
+
+    // Prevent overlapping lookups while one is already in flight.
+    let (_keep_tx, rx) = std::sync::mpsc::channel::<LocalSendLookup>();
+    // Trigger one lookup via mock that resolves cleanly, after checking a second call is ignored while busy.
+    let pending_mock = MockLocalSend::new();
+    pending_mock.lock().devices_results.push_back(Ok(None));
+    app.set_localsend_backend(pending_mock.clone());
+    app.localsend_lookup_pending = Some((vec![movie.clone()], Task::done(LocalSendLookup::Error("first".into()))));
+    app.send_with_localsend(vec![notes.clone()]);
+    frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    assert!(pending_mock.lock().devices_calls.is_empty(), "overlapping lookup must be ignored");
+    drop(rx);
+
+    // Error lookup and standard fallback report expected toasts with "items" wording.
+    app.toasts.clear();
+    app.localsend_lookup_pending = Some((
         vec![movie.clone()],
         Task::done(LocalSendLookup::Error("daemon unreachable".into())),
     ));
-    // Standard GUI fallback result still reports standard message.
-    app.localsend_lookup_pending.push((
+    frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    app.localsend_lookup_pending = Some((
         vec![movie.clone(), notes.clone()],
         Task::done(LocalSendLookup::Standard(Ok(()))),
     ));
@@ -3459,51 +3721,26 @@ fn localsend_omarchy_lookup_and_request_toasts() {
         seen,
         vec![
             (ToastKind::Error, "Couldn't send with LocalSend: daemon unreachable"),
-            (ToastKind::Info, "Opened 2 files in LocalSend. Choose a device to send"),
-        ]
-    );
-
-    // Omarchy send results toast request status, not transfer completion.
-    app.toasts.clear();
-    app.localsend_send_pending.push(((vec![movie.clone()], "Pixel 8".into()), Task::done(Ok(()))));
-    app.localsend_send_pending.push(((vec![movie.clone(), notes.clone()], "Pixel 8".into()), Task::done(Ok(()))));
-    app.localsend_send_pending.push(((vec![movie.clone()], "Pixel 8".into()), Task::done(Err("rejected".into()))));
-    app.localsend_send_pending.push(((vec![movie.clone()], "Pixel 8".into()), Task::done(Err(String::new()))));
-    frame(&ctx, &mut app, vec![], Modifiers::NONE);
-    assert!(app.localsend_send_pending.is_empty());
-    let seen: Vec<(ToastKind, &str)> = app.toasts.iter().map(|t| (t.kind, t.text.as_str())).collect();
-    assert_eq!(
-        seen,
-        vec![
-            (ToastKind::Info, "Send request started for fc_mock_movie.mp4 to Pixel 8"),
-            (ToastKind::Info, "Send request started for 2 files to Pixel 8"),
-            (ToastKind::Error, "Couldn't start LocalSend request to Pixel 8: rejected"),
-            (ToastKind::Error, "Couldn't start LocalSend request to Pixel 8"),
+            (ToastKind::Info, "Opened 2 items in LocalSend. Choose a device to send"),
         ]
     );
 }
 
 #[test]
 fn localsend_chooser_ui_cancel_selection_and_refresh_state() {
-    use crate::app::LocalSendChooser;
+    use crate::app::{LOCALSEND_MAX_REQUERIES, LocalSendChooser};
     use crate::background::Task;
-    use crate::localsend::Device;
+    use crate::localsend::{Discovery, Transfer};
 
     let movie = std::path::PathBuf::from("/tmp/fc_chooser_movie.mp4");
     let notes = std::path::PathBuf::from("/tmp/fc_chooser_notes.txt");
-    let dev_a = Device {
-        alias: "Pixel 8".into(),
-        fingerprint: "fp-a".into(),
-        address: "192.168.1.42".into(),
-    };
-    let dev_b = Device {
-        alias: "Work Laptop".into(),
-        fingerprint: "fp-b".into(),
-        address: "192.168.1.88".into(),
-    };
+    let dev_a = mock_device("Pixel 8", "fp-a", "192.168.1.42", "Google Pixel 8", "mobile");
+    let dev_b = mock_device("Work Laptop", "fp-b", "192.168.1.88", "ThinkPad X1", "desktop");
 
     let ctx = egui::Context::default();
     let mut app = App::new(Some(std::env::temp_dir().join("unused_ls_chooser.png")));
+    let mock = MockLocalSend::new();
+    app.set_localsend_backend(mock.clone());
 
     let snapshot = |ctx: &egui::Context, app: &mut App| -> egui::FullOutput {
         frame(ctx, app, vec![], Modifiers::NONE);
@@ -3541,100 +3778,575 @@ fn localsend_chooser_ui_cancel_selection_and_refresh_state() {
             );
         }
     };
+    let double_click = |ctx: &egui::Context, app: &mut App, pos: Pos2| {
+        click(ctx, app, pos);
+        click(ctx, app, pos);
+    };
 
     // Empty state shows filename and closes cleanly on Escape without sending.
-    app.localsend_chooser = Some(LocalSendChooser::new(vec![movie.clone()], Vec::new()));
+    app.localsend_chooser = Some(LocalSendChooser::with_backend(
+        vec![movie.clone()],
+        Discovery { devices: Vec::new(), refreshing: false },
+        mock.clone(),
+    ));
     let out = snapshot(&ctx, &mut app);
     assert!(find_text(&out, "Sending fc_chooser_movie.mp4").is_some());
     assert!(find_text(&out, "No nearby LocalSend devices found.").is_some());
     key(&ctx, &mut app, Key::Escape, Modifiers::NONE);
     assert!(app.localsend_chooser.is_none());
-    assert!(app.localsend_send_pending.is_empty());
+    assert!(mock.lock().send_calls.is_empty());
 
-    // Multi-file chooser renders count, device aliases/addresses, and selects without sending.
-    app.localsend_chooser = Some(LocalSendChooser::new(
+    // Multi-item chooser renders "items", aliases, model/address, and device type.
+    app.localsend_chooser = Some(LocalSendChooser::with_backend(
         vec![movie.clone(), notes.clone()],
-        vec![dev_a.clone(), dev_b.clone()],
+        Discovery { devices: vec![dev_a.clone(), dev_b.clone()], refreshing: false },
+        mock.clone(),
     ));
     let out = snapshot(&ctx, &mut app);
-    assert!(find_text(&out, "Sending 2 files").is_some());
+    assert!(find_text(&out, "Sending 2 items").is_some());
     assert!(find_text(&out, "Pixel 8").is_some());
-    assert!(find_text(&out, "192.168.1.42").is_some());
+    assert!(find_text(&out, "Mobile").is_some());
+    assert!(find_text(&out, "Google Pixel 8 · 192.168.1.42").is_some());
     assert!(find_text(&out, "Work Laptop").is_some());
-    assert!(find_text(&out, "192.168.1.88").is_some());
+    assert!(find_text(&out, "Desktop").is_some());
+    assert!(find_text(&out, "ThinkPad X1 · 192.168.1.88").is_some());
 
-    // Single-click selects the device row without starting a send.
+    // Single-click selects without starting a send.
     let dev_a_pos = find_text(&out, "Pixel 8").expect("Pixel 8 row visible");
     click(&ctx, &mut app, dev_a_pos);
-    assert_eq!(
-        app.localsend_chooser.as_ref().and_then(|c| c.selected.as_deref()),
-        Some("fp-a")
-    );
-    assert!(app.localsend_send_pending.is_empty());
+    assert_eq!(app.localsend_chooser.as_ref().and_then(|c| c.selected.as_deref()), Some("fp-a"));
+    assert!(mock.lock().send_calls.is_empty());
 
-    // Arrow navigation moves selection and keeps clamping at ends.
+    // Arrow navigation moves selection, clamps at ends, and requests scroll into view.
     key(&ctx, &mut app, Key::ArrowDown, Modifiers::NONE);
-    assert_eq!(
-        app.localsend_chooser.as_ref().and_then(|c| c.selected.as_deref()),
-        Some("fp-b")
-    );
+    assert_eq!(app.localsend_chooser.as_ref().and_then(|c| c.selected.as_deref()), Some("fp-b"));
     key(&ctx, &mut app, Key::ArrowDown, Modifiers::NONE);
-    assert_eq!(
-        app.localsend_chooser.as_ref().and_then(|c| c.selected.as_deref()),
-        Some("fp-b")
-    );
+    assert_eq!(app.localsend_chooser.as_ref().and_then(|c| c.selected.as_deref()), Some("fp-b"));
     key(&ctx, &mut app, Key::ArrowUp, Modifiers::NONE);
-    assert_eq!(
-        app.localsend_chooser.as_ref().and_then(|c| c.selected.as_deref()),
-        Some("fp-a")
-    );
+    assert_eq!(app.localsend_chooser.as_ref().and_then(|c| c.selected.as_deref()), Some("fp-a"));
 
-    // Refresh task completion updates devices, retains matching selection, schedules async re-query,
-    // and never falls back to GUI on Ok(None) or Err.
+    // Keyboard scroll-into-view brings off-screen device into the scroll viewport.
+    let many: Vec<_> = (0..14)
+        .map(|i| mock_device(&format!("Device {i:02}"), &format!("fp-{i:02}"), &format!("10.0.0.{i}"), "Model", "desktop"))
+        .collect();
+    app.localsend_chooser = Some(LocalSendChooser::with_backend(
+        vec![movie.clone()],
+        Discovery { devices: many, refreshing: false },
+        mock.clone(),
+    ));
+    let before = snapshot(&ctx, &mut app);
+    let last_before = find_text(&before, "Device 13");
+    for _ in 0..14 {
+        key(&ctx, &mut app, Key::ArrowDown, Modifiers::NONE);
+    }
+    let after = snapshot(&ctx, &mut app);
+    assert_eq!(app.localsend_chooser.as_ref().and_then(|c| c.selected.as_deref()), Some("fp-13"));
+    let last_after = find_text(&after, "Device 13").expect("Device 13 rendered after scrolling");
+    if let Some(prev_pos) = last_before {
+        assert!(last_after.y < prev_pos.y, "scroll area must move Device 13 upward into view");
+    }
+
+    // Refresh button disabled during scan, follows daemon.refreshing with bounded retries,
+    // and stops cleanly on false, exhausted retries, Ok(None), or Err.
+    app.localsend_chooser = Some(LocalSendChooser::with_backend(
+        vec![movie.clone()],
+        Discovery { devices: vec![dev_a.clone()], refreshing: true },
+        mock.clone(),
+    ));
+    let out = snapshot(&ctx, &mut app);
+    assert!(find_text(&out, "Searching…").is_some());
+    let refresh_pos = find_text(&out, "⟳ Refresh").expect("Refresh button visible");
+    click(&ctx, &mut app, refresh_pos);
+    assert!(mock.lock().devices_calls.is_empty(), "Refresh must stay disabled during scan");
+
     {
         let chooser = app.localsend_chooser.as_mut().unwrap();
+        assert_eq!(chooser.requeries_left, LOCALSEND_MAX_REQUERIES);
+        chooser.selected = Some("fp-a".into());
         chooser.requeries_left = 1;
-        chooser.refreshing = true;
-        chooser.task = Some(Task::done(Ok(Some(vec![dev_a.clone()]))));
+        chooser.task = Some(Task::done(Ok(Some(Discovery {
+            devices: vec![dev_a.clone()],
+            refreshing: true,
+        }))));
         chooser.poll(&ctx, &app.wake);
-        assert_eq!(chooser.devices, vec![dev_a.clone()]);
         assert_eq!(chooser.selected.as_deref(), Some("fp-a"));
-        assert!(chooser.refreshing);
-        assert!(chooser.requery_at.is_some());
+        assert!(chooser.is_scanning());
         assert_eq!(chooser.requeries_left, 0);
+        assert!(chooser.requery_at.is_some());
 
-        // Final refresh removing selected device clears selection and stops refreshing.
+        // Bounded retries exhausted even while daemon still reports refreshing: true.
         chooser.requery_at = None;
-        chooser.task = Some(Task::done(Ok(Some(vec![dev_b.clone()]))));
+        chooser.task = Some(Task::done(Ok(Some(Discovery {
+            devices: vec![dev_a.clone()],
+            refreshing: true,
+        }))));
+        chooser.poll(&ctx, &app.wake);
+        assert!(!chooser.is_scanning(), "bounded retries must stop polling");
+        assert!(chooser.requery_at.is_none());
+
+        // daemon.refreshing == false stops immediately and clears missing selection.
+        chooser.requeries_left = 5;
+        chooser.refreshing = true;
+        chooser.task = Some(Task::done(Ok(Some(Discovery {
+            devices: vec![dev_b.clone()],
+            refreshing: false,
+        }))));
         chooser.poll(&ctx, &app.wake);
         assert_eq!(chooser.devices, vec![dev_b.clone()]);
         assert!(chooser.selected.is_none());
-        assert!(!chooser.refreshing);
-        assert!(chooser.requery_at.is_none());
+        assert!(!chooser.is_scanning());
+        assert_eq!(chooser.requeries_left, 0);
 
-        // Ok(None) on refresh sets an inline error without GUI fallback or dropping devices.
+        // Ok(None) and Err set inline errors without GUI fallback or losing device list.
         chooser.task = Some(Task::done(Ok(None)));
         chooser.poll(&ctx, &app.wake);
-        assert_eq!(
-            chooser.error.as_deref(),
-            Some("Omarchy LocalSend daemon is no longer running.")
-        );
+        assert_eq!(chooser.error.as_deref(), Some("Omarchy LocalSend daemon is no longer running."));
         assert_eq!(chooser.devices, vec![dev_b.clone()]);
-        assert!(!chooser.refreshing);
 
-        // RPC error sets an inline error without GUI fallback.
         chooser.task = Some(Task::done(Err("rpc timeout".into())));
         chooser.poll(&ctx, &app.wake);
         assert_eq!(chooser.error.as_deref(), Some("rpc timeout"));
-        assert!(!chooser.refreshing);
+        assert!(!chooser.is_scanning());
     }
 
-    // Cancel button closes chooser without sending.
+    // Enter guard when Cancel or Refresh is focused: must NEVER trigger a send!
+    app.localsend_chooser = Some(LocalSendChooser::with_backend(
+        vec![movie.clone()],
+        Discovery { devices: vec![dev_a.clone(), dev_b.clone()], refreshing: false },
+        mock.clone(),
+    ));
+    app.localsend_chooser.as_mut().unwrap().selected = Some("fp-a".into());
+    let _ = snapshot(&ctx, &mut app);
+    let (cancel_id, _) = app.localsend_chooser.as_ref().unwrap().footer_ids.expect("footer IDs recorded");
+    ctx.memory_mut(|m| m.request_focus(cancel_id));
+    let _ = snapshot(&ctx, &mut app);
+    key(&ctx, &mut app, Key::Enter, Modifiers::NONE);
+    assert!(app.localsend_chooser.is_none(), "Enter on focused Cancel must close chooser");
+    assert!(mock.lock().send_calls.is_empty(), "Enter on focused Cancel must not send");
+
+    app.localsend_chooser = Some(LocalSendChooser::with_backend(
+        vec![movie.clone()],
+        Discovery { devices: vec![dev_a.clone(), dev_b.clone()], refreshing: false },
+        mock.clone(),
+    ));
+    app.localsend_chooser.as_mut().unwrap().selected = Some("fp-a".into());
+    mock.lock().devices_results.push_back(Ok(Some(Discovery {
+        devices: vec![dev_a.clone(), dev_b.clone()],
+        refreshing: false,
+    })));
+    let _ = snapshot(&ctx, &mut app);
+    let (_, refresh_id) = app.localsend_chooser.as_ref().unwrap().footer_ids.expect("footer IDs recorded");
+    ctx.memory_mut(|m| m.request_focus(refresh_id));
+    let _ = snapshot(&ctx, &mut app);
+    key(&ctx, &mut app, Key::Enter, Modifiers::NONE);
+    assert!(app.localsend_chooser.is_some(), "Enter on focused Refresh must keep chooser open");
+    assert!(mock.lock().send_calls.is_empty(), "Enter on focused Refresh must not send");
+    wait_until(&ctx, &mut app, |_| !mock.lock().devices_calls.is_empty());
+    assert_eq!(mock.lock().devices_calls, vec![true]);
+
+    // Actual Send button click triggers mock omarchy_send once without real network.
+    mock.lock().send_results.push_back(Ok(Transfer {
+        id: "tx-btn".into(),
+        state: "completed".into(),
+        completed: 10,
+        total: 10,
+        error: None,
+    }));
+    app.localsend_chooser = Some(LocalSendChooser::with_backend(
+        vec![movie.clone()],
+        Discovery { devices: vec![dev_a.clone(), dev_b.clone()], refreshing: false },
+        mock.clone(),
+    ));
     let out = snapshot(&ctx, &mut app);
-    assert!(find_text(&out, "rpc timeout").is_some());
-    let cancel_pos = find_text(&out, "Cancel").expect("Cancel button visible");
-    click(&ctx, &mut app, cancel_pos);
+    let dev_a_pos = find_text(&out, "Pixel 8").unwrap();
+    click(&ctx, &mut app, dev_a_pos);
+    let out = snapshot(&ctx, &mut app);
+    let send_pos = find_text(&out, "Send").expect("Send button visible");
+    click(&ctx, &mut app, send_pos);
     assert!(app.localsend_chooser.is_none());
-    assert!(app.localsend_send_pending.is_empty());
+    wait_until(&ctx, &mut app, |a| a.localsend_transfers.is_empty() && !a.toasts.is_empty());
+    assert_eq!(mock.lock().send_calls, vec![(vec![movie.clone()], "fp-a".into())]);
+
+    // Actual Enter key (without Cancel/Refresh focused) sends selected device once.
+    mock.lock().send_calls.clear();
+    mock.lock().send_results.push_back(Ok(Transfer {
+        id: "tx-enter".into(),
+        state: "completed".into(),
+        completed: 10,
+        total: 10,
+        error: None,
+    }));
+    app.toasts.clear();
+    app.localsend_chooser = Some(LocalSendChooser::with_backend(
+        vec![movie.clone(), notes.clone()],
+        Discovery { devices: vec![dev_a.clone(), dev_b.clone()], refreshing: false },
+        mock.clone(),
+    ));
+    ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+    });
+    let _ = snapshot(&ctx, &mut app);
+    key(&ctx, &mut app, Key::ArrowDown, Modifiers::NONE); // fp-a
+    key(&ctx, &mut app, Key::ArrowDown, Modifiers::NONE); // fp-b
+    key(&ctx, &mut app, Key::Enter, Modifiers::NONE);
+    assert!(app.localsend_chooser.is_none());
+    wait_until(&ctx, &mut app, |a| a.localsend_transfers.is_empty() && !a.toasts.is_empty());
+    assert_eq!(mock.lock().send_calls, vec![(vec![movie.clone(), notes.clone()], "fp-b".into())]);
+
+    // Actual double-click on a device row sends once without real network.
+    mock.lock().send_calls.clear();
+    mock.lock().send_results.push_back(Ok(Transfer {
+        id: "tx-dbl".into(),
+        state: "completed".into(),
+        completed: 10,
+        total: 10,
+        error: None,
+    }));
+    app.toasts.clear();
+    app.localsend_chooser = Some(LocalSendChooser::with_backend(
+        vec![movie.clone()],
+        Discovery { devices: vec![dev_a.clone(), dev_b.clone()], refreshing: false },
+        mock.clone(),
+    ));
+    // Let the earlier click expire before a deliberate double-click.
+    for _ in 0..45 {
+        frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    }
+    let out = snapshot(&ctx, &mut app);
+    let dev_a_pos = find_text(&out, "Pixel 8").unwrap();
+    double_click(&ctx, &mut app, dev_a_pos);
+    assert!(app.localsend_chooser.is_none());
+    wait_until(&ctx, &mut app, |a| a.localsend_transfers.is_empty() && !a.toasts.is_empty());
+    assert_eq!(mock.lock().send_calls, vec![(vec![movie.clone()], "fp-a".into())]);
+}
+
+#[test]
+fn localsend_omarchy_transfer_progress_cancel_and_outcomes() {
+    use crate::app::{
+        LOCALSEND_MAX_CANCELLING_POLLS, LOCALSEND_MAX_STALL_POLLS, LOCALSEND_TRANSFER_MAX_ERRORS,
+        ToastKind, TransferPhase,
+    };
+    use crate::background::Task;
+    use crate::localsend::Transfer;
+
+    let movie = std::path::PathBuf::from("/tmp/fc_tx_movie.mp4");
+    let folder = std::path::PathBuf::from("/tmp/fc_tx_folder");
+    let pixel = mock_device("Pixel 8", "fp-pixel", "192.168.1.42", "Google Pixel 8", "mobile");
+
+    let ctx = egui::Context::default();
+    let mut app = App::new(Some(std::env::temp_dir().join("unused_ls_tx.png")));
+    let mock = MockLocalSend::new();
+    app.set_localsend_backend(mock.clone());
+
+    let snapshot = |ctx: &egui::Context, app: &mut App| -> egui::FullOutput {
+        frame(ctx, app, vec![], Modifiers::NONE);
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 750.0))),
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        );
+        out.textures_delta.clear();
+        out
+    };
+    let find_text = |out: &egui::FullOutput, needle: &str| -> Option<Pos2> {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) if t.galley.job.text == needle => {
+                Some(Rect::from_min_size(t.pos, t.galley.size()).center())
+            }
+            _ => None,
+        })
+    };
+    let has_text_containing = |out: &egui::FullOutput, needle: &str| -> bool {
+        out.shapes.iter().any(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) => t.galley.job.text.contains(needle),
+            _ => false,
+        })
+    };
+    let click = |ctx: &egui::Context, app: &mut App, pos: Pos2| {
+        frame(ctx, app, vec![Event::PointerMoved(pos)], Modifiers::NONE);
+        for pressed in [true, false] {
+            frame(
+                ctx,
+                app,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+                Modifiers::NONE,
+            );
+        }
+    };
+
+    // 1. Happy path: preparing -> transferring (50%) -> completed, polling ONLY exact returned ID.
+    mock.lock().send_results.push_back(Ok(Transfer {
+        id: "tx-42".into(),
+        state: "preparing".into(),
+        completed: 0,
+        total: 1_000_000,
+        error: None,
+    }));
+    mock.lock().transfer_results.push_back(Ok(Transfer {
+        id: "tx-42".into(),
+        state: "transferring".into(),
+        completed: 500_000,
+        total: 1_000_000,
+        error: None,
+    }));
+    mock.lock().transfer_results.push_back(Ok(Transfer {
+        id: "tx-42".into(),
+        state: "completed".into(),
+        completed: 1_000_000,
+        total: 1_000_000,
+        error: None,
+    }));
+
+    app.send_with_localsend_device(vec![movie.clone()], pixel.clone());
+    wait_until(&ctx, &mut app, |a| {
+        a.localsend_transfers
+            .first()
+            .is_some_and(|t| matches!(t.phase, TransferPhase::Active(_)))
+    });
+    let out = snapshot(&ctx, &mut app);
+    assert!(find_text(&out, "LocalSend → Pixel 8").is_some());
+    assert!(has_text_containing(&out, "Waiting for recipient…"));
+
+    // Trigger next poll -> transferring 50%.
+    app.localsend_transfers[0].next_poll_at = Some(std::time::Instant::now());
+    wait_until(&ctx, &mut app, |a| {
+        a.localsend_transfers
+            .first()
+            .and_then(|t| t.progress_fraction())
+            .is_some()
+    });
+    let out = snapshot(&ctx, &mut app);
+    assert!(has_text_containing(&out, "50%"));
+
+    // Trigger final poll -> completed toast & card removed.
+    app.localsend_transfers[0].next_poll_at = Some(std::time::Instant::now());
+    wait_until(&ctx, &mut app, |a| a.localsend_transfers.is_empty());
+    assert_eq!(mock.lock().transfer_calls, vec!["tx-42".to_string(), "tx-42".to_string()]);
+    assert_eq!(app.toasts.len(), 1);
+    assert_eq!(app.toasts[0].kind, ToastKind::Success);
+    assert_eq!(app.toasts[0].text, "Sent fc_tx_movie.mp4 to Pixel 8");
+
+    // 2. Cancellation via actual Cancel button click: no duplicate cancel calls, reports cancelled.
+    app.toasts.clear();
+    mock.lock().transfer_calls.clear();
+    mock.lock().cancel_calls.clear();
+    mock.lock().send_results.push_back(Ok(Transfer {
+        id: "tx-cancel".into(),
+        state: "transferring".into(),
+        completed: 200,
+        total: 1000,
+        error: None,
+    }));
+    mock.lock().cancel_results.push_back(Ok(()));
+    mock.lock().transfer_results.push_back(Ok(Transfer {
+        id: "tx-cancel".into(),
+        state: "cancelling".into(),
+        completed: 200,
+        total: 1000,
+        error: None,
+    }));
+    mock.lock().transfer_results.push_back(Ok(Transfer {
+        id: "tx-cancel".into(),
+        state: "cancelled".into(),
+        completed: 200,
+        total: 1000,
+        error: None,
+    }));
+
+    app.send_with_localsend_device(vec![movie.clone(), folder.clone()], pixel.clone());
+    wait_until(&ctx, &mut app, |a| {
+        a.localsend_transfers
+            .first()
+            .is_some_and(|t| t.can_cancel())
+    });
+    let out = snapshot(&ctx, &mut app);
+    assert!(has_text_containing(&out, "2 items"));
+    let cancel_pos = find_text(&out, "Cancel").expect("Cancel button visible on transfer card");
+    click(&ctx, &mut app, cancel_pos);
+    // Clicking again while cancelling must not duplicate cancel RPC.
+    let out = snapshot(&ctx, &mut app);
+    assert!(find_text(&out, "Cancelling…").is_some());
+    click(&ctx, &mut app, cancel_pos);
+    wait_until(&ctx, &mut app, |_| !mock.lock().transfer_calls.is_empty());
+    assert_eq!(mock.lock().cancel_calls, vec!["tx-cancel".to_string()]);
+    // Next poll delivers terminal "cancelled".
+    if let Some(tx) = app.localsend_transfers.first_mut() {
+        tx.next_poll_at = Some(std::time::Instant::now());
+    }
+    wait_until(&ctx, &mut app, |a| a.localsend_transfers.is_empty());
+    assert_eq!(app.toasts.len(), 1);
+    assert_eq!(app.toasts[0].kind, ToastKind::Info);
+    assert_eq!(app.toasts[0].text, "Cancelled sending 2 items to Pixel 8");
+
+    // 3. Cancel RPC error reports toast and re-enables retry.
+    app.toasts.clear();
+    mock.lock().send_results.push_back(Ok(Transfer {
+        id: "tx-cerr".into(),
+        state: "transferring".into(),
+        completed: 10,
+        total: 100,
+        error: None,
+    }));
+    mock.lock().cancel_results.push_back(Err("daemon busy".into()));
+    mock.lock().transfer_results.push_back(Ok(Transfer {
+        id: "tx-cerr".into(),
+        state: "transferring".into(),
+        completed: 20,
+        total: 100,
+        error: None,
+    }));
+    app.send_with_localsend_device(vec![movie.clone()], pixel.clone());
+    wait_until(&ctx, &mut app, |a| a.localsend_transfers.first().is_some_and(|t| t.can_cancel()));
+    app.localsend_transfers[0].request_cancel(&app.wake);
+    wait_until(&ctx, &mut app, |a| !a.toasts.is_empty());
+    assert_eq!(app.toasts[0].kind, ToastKind::Error);
+    assert_eq!(app.toasts[0].text, "Couldn't cancel LocalSend transfer to Pixel 8: daemon busy");
+    assert!(app.localsend_transfers[0].can_cancel(), "failed cancel must allow retry");
+    app.localsend_transfers.clear();
+
+    // 4. Terminal / error / unknown / mismatched-id / bounded-poll outcomes.
+    let cases = [
+        (
+            Ok(Transfer { id: "t1".into(), state: "declined".into(), completed: 0, total: 10, error: None }),
+            ToastKind::Error,
+            "Pixel 8 declined fc_tx_movie.mp4",
+        ),
+        (
+            Ok(Transfer { id: "t2".into(), state: "failed".into(), completed: 0, total: 10, error: Some("broken pipe".into()) }),
+            ToastKind::Error,
+            "LocalSend transfer to Pixel 8 failed: broken pipe",
+        ),
+        (
+            Ok(Transfer { id: "t3".into(), state: "failed".into(), completed: 0, total: 10, error: None }),
+            ToastKind::Error,
+            "LocalSend transfer to Pixel 8 failed",
+        ),
+        (
+            Ok(Transfer { id: "t4".into(), state: "mystery".into(), completed: 0, total: 10, error: None }),
+            ToastKind::Error,
+            "LocalSend transfer to Pixel 8 returned an unknown status (mystery)",
+        ),
+        (
+            Ok(Transfer { id: String::new(), state: "preparing".into(), completed: 0, total: 10, error: None }),
+            ToastKind::Error,
+            "Couldn't track LocalSend transfer to Pixel 8: missing transfer ID",
+        ),
+        (
+            Err("rejected".into()),
+            ToastKind::Error,
+            "Couldn't start LocalSend request to Pixel 8: rejected",
+        ),
+        (
+            Err(String::new()),
+            ToastKind::Error,
+            "Couldn't start LocalSend request to Pixel 8",
+        ),
+    ];
+    for (res, expected_kind, expected_msg) in cases {
+        app.toasts.clear();
+        mock.lock().send_results.push_back(res);
+        app.send_with_localsend_device(vec![movie.clone()], pixel.clone());
+        wait_until(&ctx, &mut app, |a| a.localsend_transfers.is_empty());
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts[0].kind, expected_kind);
+        assert_eq!(app.toasts[0].text, expected_msg);
+    }
+
+    // 5. Mismatched transfer ID returned by poll stops tracking cleanly.
+    app.toasts.clear();
+    mock.lock().send_results.push_back(Ok(Transfer {
+        id: "tx-mine".into(),
+        state: "preparing".into(),
+        completed: 0,
+        total: 10,
+        error: None,
+    }));
+    app.send_with_localsend_device(vec![movie.clone()], pixel.clone());
+    wait_until(&ctx, &mut app, |a| a.localsend_transfers.first().is_some_and(|t| t.transfer_id() == Some("tx-mine")));
+    app.localsend_transfers[0].poll_task = Some(Task::done(Ok(Transfer {
+        id: "tx-someone-else".into(),
+        state: "transferring".into(),
+        completed: 5,
+        total: 10,
+        error: None,
+    })));
+    frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    assert!(app.localsend_transfers.is_empty());
+    assert_eq!(app.toasts[0].kind, ToastKind::Error);
+    assert!(app.toasts[0].text.contains("different transfer"));
+
+    // 6. Bounded poll errors, cancelling timeout, and stall bound stop cleanly.
+    app.toasts.clear();
+    mock.lock().send_results.push_back(Ok(Transfer {
+        id: "tx-err".into(),
+        state: "transferring".into(),
+        completed: 0,
+        total: 100,
+        error: None,
+    }));
+    app.send_with_localsend_device(vec![movie.clone()], pixel.clone());
+    wait_until(&ctx, &mut app, |a| a.localsend_transfers.first().is_some_and(|t| t.transfer_id() == Some("tx-err")));
+    for _ in 0..LOCALSEND_TRANSFER_MAX_ERRORS {
+        app.localsend_transfers[0].poll_task = Some(Task::done(Err("socket gone".into())));
+        frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    }
+    assert!(app.localsend_transfers.is_empty());
+    assert_eq!(app.toasts[0].kind, ToastKind::Error);
+    assert_eq!(app.toasts[0].text, "Lost track of LocalSend transfer to Pixel 8: socket gone");
+
+    app.toasts.clear();
+    mock.lock().send_results.push_back(Ok(Transfer {
+        id: "tx-stuck-cancel".into(),
+        state: "cancelling".into(),
+        completed: 0,
+        total: 100,
+        error: None,
+    }));
+    app.send_with_localsend_device(vec![movie.clone()], pixel.clone());
+    wait_until(&ctx, &mut app, |a| a.localsend_transfers.first().is_some_and(|t| t.transfer_id() == Some("tx-stuck-cancel")));
+    app.localsend_transfers[0].cancelling_polls = LOCALSEND_MAX_CANCELLING_POLLS - 1;
+    app.localsend_transfers[0].poll_task = Some(Task::done(Ok(Transfer {
+        id: "tx-stuck-cancel".into(),
+        state: "cancelling".into(),
+        completed: 0,
+        total: 100,
+        error: None,
+    })));
+    frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    assert!(app.localsend_transfers.is_empty());
+    assert_eq!(app.toasts[0].kind, ToastKind::Error);
+    assert!(app.toasts[0].text.contains("confirm cancellation"));
+
+    app.toasts.clear();
+    mock.lock().send_results.push_back(Ok(Transfer {
+        id: "tx-stall".into(),
+        state: "preparing".into(),
+        completed: 0,
+        total: 100,
+        error: None,
+    }));
+    app.send_with_localsend_device(vec![movie.clone()], pixel.clone());
+    wait_until(&ctx, &mut app, |a| a.localsend_transfers.first().is_some_and(|t| t.transfer_id() == Some("tx-stall")));
+    app.localsend_transfers[0].stall_polls = LOCALSEND_MAX_STALL_POLLS - 1;
+    app.localsend_transfers[0].poll_task = Some(Task::done(Ok(Transfer {
+        id: "tx-stall".into(),
+        state: "preparing".into(),
+        completed: 0,
+        total: 100,
+        error: None,
+    })));
+    frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    assert!(app.localsend_transfers.is_empty());
+    assert_eq!(app.toasts[0].kind, ToastKind::Error);
+    assert!(app.toasts[0].text.contains("no status updates"));
 }
 

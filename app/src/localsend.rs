@@ -1,32 +1,47 @@
-//! Launches an installed LocalSend GUI with the selected local files.
+//! Launches an installed LocalSend GUI with the selected local files or folders.
 //!
 //! Verified against upstream `localsend/localsend` (`main`):
 //! - `preInit` passes startup `args` to a running instance or handles them on launch;
 //!   we never pass `--hidden`, so the window opens for the user to pick a recipient.
-//! - `LoadSelectionFromArgsAction` accepts plain filesystem paths (not `file://` URIs)
-//!   in a single invocation and skips arguments starting with `-`. Requiring absolute
-//!   paths prevents leading-dash names from being dropped.
+//! - `LoadSelectionFromArgsAction` accepts plain filesystem paths (files and folders,
+//!   not `file://` URIs) in a single invocation and skips arguments starting with `-`.
+//!   Requiring absolute paths prevents leading-dash names from being dropped.
 //! - Flathub manifest `org.localsend.localsend_app.yml` only grants
 //!   `--filesystem=xdg-download`, so Flatpak launches use
 //!   `flatpak run --file-forwarding org.localsend.localsend_app @@ <paths...> @@`.
+//!   Flatpak `--file-forwarding` does not reliably forward directories through the
+//!   document portal, so folder selections are rejected with a clear error for Flatpak.
 //! - The Windows Inno installer places `localsend_app.exe` under `{autopf}\LocalSend`.
 
 mod omarchy;
 
-pub(crate) use omarchy::{Device, omarchy_devices, omarchy_send};
+pub(crate) use omarchy::{
+    Device, Discovery, Transfer, omarchy_cancel, omarchy_devices, omarchy_send, omarchy_transfer,
+    omarchy_validate,
+};
 
 #[cfg(any(target_os = "linux", windows))]
 use std::ffi::OsStr;
 #[cfg(windows)]
 use std::ffi::OsString;
-use std::path::PathBuf;
+#[cfg(any(target_os = "linux", windows))]
+use std::io::Read;
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
 #[cfg(any(target_os = "linux", windows))]
 use std::path::Path;
+use std::path::PathBuf;
 #[cfg(any(target_os = "linux", windows))]
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+#[cfg(any(target_os = "linux", windows))]
+use std::sync::{Arc, Condvar, Mutex};
+#[cfg(any(target_os = "linux", windows))]
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 const FLATPAK_APP_ID: &str = "org.localsend.localsend_app";
+#[cfg(target_os = "linux")]
+const FLATPAK_INFO_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(target_os = "linux")]
 const LINUX_NAMES: &[&str] = &["localsend", "localsend_app"];
 #[cfg(target_os = "linux")]
@@ -44,6 +59,17 @@ const LINUX_CANDIDATES: &[&str] = &[
 
 #[cfg(windows)]
 const WINDOWS_NAMES: &[&str] = &["localsend_app.exe", "localsend.exe"];
+#[cfg(windows)]
+const WINDOWS_MAX_COMMAND_LINE_CHARS: usize = 32_767;
+#[cfg(windows)]
+const WINDOWS_ERROR_FILENAME_EXCED_RANGE: i32 = 206;
+
+#[cfg(any(target_os = "linux", windows))]
+const IMMEDIATE_FAILURE_WAIT: Duration = Duration::from_millis(250);
+#[cfg(any(target_os = "linux", windows))]
+const STDERR_FLUSH_WAIT: Duration = Duration::from_millis(50);
+#[cfg(any(target_os = "linux", windows))]
+const MAX_STDERR_CAPTURE: usize = 2048;
 
 #[cfg(any(target_os = "linux", windows))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,12 +90,20 @@ impl Install {
     }
 }
 
+#[cfg(any(target_os = "linux", windows))]
+#[derive(Debug, Default)]
+struct ValidatedPaths {
+    #[cfg(target_os = "linux")]
+    first_folder: Option<String>,
+}
+
 /// Launches LocalSend with all `paths` in one call without waiting for the app to exit.
 pub(crate) fn send(paths: &[PathBuf]) -> Result<(), String> {
     #[cfg(any(target_os = "linux", windows))]
     {
-        validate_paths(paths)?;
+        let validated = validate_paths(paths)?;
         let install = find_install()?;
+        validate_for_install(&install, paths, &validated)?;
         let mut command = build_command(&install, paths);
         spawn_detached(&mut command, &install)
     }
@@ -81,41 +115,129 @@ pub(crate) fn send(paths: &[PathBuf]) -> Result<(), String> {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-fn validate_paths(paths: &[PathBuf]) -> Result<(), String> {
+fn validate_basic_path(path: &Path) -> Result<String, String> {
+    if path.as_os_str().is_empty() {
+        return Err("Cannot send an empty path with LocalSend.".into());
+    }
+    let name = crate::fsx::display_name(path);
+    if !path.is_absolute() {
+        return Err(format!(
+            "Cannot send \"{name}\": LocalSend requires an absolute local path."
+        ));
+    }
+    Ok(name)
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn format_path_io_error(name: &str, err: std::io::Error) -> String {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => {
+            format!("Cannot send \"{name}\": the item no longer exists.")
+        }
+        std::io::ErrorKind::InvalidInput => {
+            format!("Cannot send \"{name}\": the path is invalid ({err}).")
+        }
+        _ => format!("Cannot send \"{name}\": {err}. Check that it is accessible and try again."),
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn validate_paths(paths: &[PathBuf]) -> Result<ValidatedPaths, String> {
     if paths.is_empty() {
-        return Err("Select at least one file to send with LocalSend.".into());
+        return Err("Select at least one file or folder to send with LocalSend.".into());
     }
+    #[cfg(target_os = "linux")]
+    let mut first_folder = None;
     for path in paths {
-        if path.as_os_str().is_empty() {
-            return Err("Cannot send an empty path with LocalSend.".into());
-        }
-        let name = crate::fsx::display_name(path);
-        if !path.is_absolute() {
-            return Err(format!(
-                "Cannot send \"{name}\": LocalSend requires an absolute local file path."
-            ));
-        }
-        let md = std::fs::metadata(path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => {
-                format!("Cannot send \"{name}\": the file no longer exists.")
-            }
-            std::io::ErrorKind::InvalidInput => {
-                format!("Cannot send \"{name}\": the path is invalid ({e}).")
-            }
-            _ => format!("Cannot send \"{name}\": {e}. Check that it is accessible and try again."),
-        })?;
+        let name = validate_basic_path(path)?;
+        let md = std::fs::metadata(path).map_err(|e| format_path_io_error(&name, e))?;
         if md.is_dir() {
+            #[cfg(target_os = "linux")]
+            if first_folder.is_none() {
+                first_folder = Some(name);
+            }
+        } else if !md.is_file() {
             return Err(format!(
-                "Cannot send \"{name}\": LocalSend only accepts local files, not folders."
-            ));
-        }
-        if !md.is_file() {
-            return Err(format!(
-                "Cannot send \"{name}\": LocalSend only accepts local files."
+                "Cannot send \"{name}\": LocalSend only accepts local files and folders."
             ));
         }
     }
-    Ok(())
+    Ok(ValidatedPaths {
+        #[cfg(target_os = "linux")]
+        first_folder,
+    })
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn validate_for_install(
+    install: &Install,
+    paths: &[PathBuf],
+    validated: &ValidatedPaths,
+) -> Result<(), String> {
+    match install {
+        Install::Native(exe) => {
+            let _ = (exe, paths, validated);
+            #[cfg(windows)]
+            if windows_command_line_utf16_len(exe.as_os_str(), paths)
+                > WINDOWS_MAX_COMMAND_LINE_CHARS
+            {
+                return Err(windows_command_too_long_error());
+            }
+            Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        Install::Flatpak(_) => {
+            let _ = paths;
+            if let Some(name) = &validated.first_folder {
+                return Err(format!(
+                    "Cannot send folder \"{name}\" with Flatpak LocalSend: Flatpak file forwarding only supports individual files. Select files instead, or use native LocalSend or the Omarchy LocalSend controller."
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_arg_utf16_len(arg: &OsStr, force_quote: bool) -> usize {
+    let units: Vec<u16> = arg.encode_wide().collect();
+    let needs_quote = force_quote
+        || units.is_empty()
+        || units
+            .iter()
+            .any(|&u| u == b' ' as u16 || u == b'\t' as u16 || u == b'"' as u16);
+    if !needs_quote {
+        return units.len();
+    }
+    let mut len = 2;
+    let mut backslashes = 0usize;
+    for u in units {
+        if u == b'\\' as u16 {
+            backslashes += 1;
+            len += 1;
+        } else if u == b'"' as u16 {
+            len += backslashes + 2;
+            backslashes = 0;
+        } else {
+            backslashes = 0;
+            len += 1;
+        }
+    }
+    len + backslashes
+}
+
+#[cfg(windows)]
+fn windows_command_line_utf16_len(program: &OsStr, paths: &[PathBuf]) -> usize {
+    let mut len = windows_arg_utf16_len(program, true) + 1;
+    for path in paths {
+        len = len.saturating_add(1 + windows_arg_utf16_len(path.as_os_str(), false));
+    }
+    len
+}
+
+#[cfg(windows)]
+fn windows_command_too_long_error() -> String {
+    "Too many items selected for LocalSend: the Windows command line exceeds the 32,767-character limit. Select fewer items or send a parent folder instead.".into()
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -138,7 +260,7 @@ fn build_command(install: &Install, paths: &[PathBuf]) -> Command {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -151,22 +273,141 @@ fn build_command(install: &Install, paths: &[PathBuf]) -> Command {
 
 #[cfg(any(target_os = "linux", windows))]
 fn spawn_detached(command: &mut Command, install: &Install) -> Result<(), String> {
-    let child = command.spawn().map_err(|e| {
+    spawn_detached_with_grace(command, install, IMMEDIATE_FAILURE_WAIT)
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn spawn_detached_with_grace(
+    command: &mut Command,
+    install: &Install,
+    grace: Duration,
+) -> Result<(), String> {
+    let mut child = command.spawn().map_err(|e| {
+        #[cfg(windows)]
+        if e.raw_os_error() == Some(WINDOWS_ERROR_FILENAME_EXCED_RANGE) {
+            return windows_command_too_long_error();
+        }
         format!(
             "Could not launch LocalSend ({}): {e}. Check that LocalSend is installed and can run.",
             install.label()
         )
     })?;
+
+    let stderr_state = child.stderr.take().and_then(|mut stderr| {
+        let state = Arc::new((Mutex::new((Vec::new(), false)), Condvar::new()));
+        let bg = Arc::clone(&state);
+        std::thread::Builder::new()
+            .name("localsend-stderr".into())
+            .spawn(move || {
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stderr.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let (lock, _) = &*bg;
+                            if let Ok(mut guard) = lock.lock()
+                                && guard.0.len() < MAX_STDERR_CAPTURE
+                            {
+                                let take = (MAX_STDERR_CAPTURE - guard.0.len()).min(n);
+                                guard.0.extend_from_slice(&chunk[..take]);
+                            }
+                        }
+                    }
+                }
+                let (lock, cvar) = &*bg;
+                if let Ok(mut guard) = lock.lock() {
+                    guard.1 = true;
+                    cvar.notify_all();
+                }
+            })
+            .ok()
+            .map(|_| state)
+    });
+
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                let detail = stderr_state
+                    .as_ref()
+                    .map(|s| read_captured_stderr(s, STDERR_FLUSH_WAIT))
+                    .unwrap_or_default();
+                return Err(format_launch_failure(install, status, &detail));
+            }
+            Ok(None) => {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                std::thread::sleep(rem.min(Duration::from_millis(15)));
+            }
+            Err(_) => break,
+        }
+    }
+
     #[cfg(target_os = "linux")]
     let _ = std::thread::Builder::new()
         .name("localsend-reap".into())
         .spawn(move || {
-            let mut child = child;
             let _ = child.wait();
         });
     #[cfg(windows)]
     drop(child);
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn read_captured_stderr(state: &Arc<(Mutex<(Vec<u8>, bool)>, Condvar)>, wait: Duration) -> String {
+    let (lock, cvar) = &**state;
+    let Ok(mut guard) = lock.lock() else {
+        return String::new();
+    };
+    let deadline = Instant::now() + wait;
+    while !guard.1 {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let Ok((next, timeout)) = cvar.wait_timeout(guard, rem) else {
+            return String::new();
+        };
+        guard = next;
+        if timeout.timed_out() {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&guard.0);
+    let cleaned: String = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(240)
+        .collect();
+    cleaned.trim().to_owned()
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn format_launch_failure(install: &Install, status: ExitStatus, stderr: &str) -> String {
+    let reason = match status.code() {
+        Some(code) => format!("exit code {code}"),
+        None => status.to_string(),
+    };
+    if stderr.is_empty() {
+        format!(
+            "LocalSend ({}) exited immediately ({reason}). Check that LocalSend is installed and can run.",
+            install.label()
+        )
+    } else {
+        format!(
+            "LocalSend ({}) failed immediately ({reason}): {stderr}",
+            install.label()
+        )
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -202,13 +443,39 @@ fn find_executable(path_var: Option<&OsStr>, fixed: &[PathBuf], names: &[&str]) 
 
 #[cfg(target_os = "linux")]
 fn flatpak_installed(flatpak: &Path) -> bool {
-    Command::new(flatpak)
+    flatpak_installed_with_timeout(flatpak, FLATPAK_INFO_TIMEOUT)
+}
+
+#[cfg(target_os = "linux")]
+fn flatpak_installed_with_timeout(flatpak: &Path, timeout: Duration) -> bool {
+    let Ok(mut child) = Command::new(flatpak)
         .args(["info", FLATPAK_APP_ID])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                };
+                std::thread::sleep(rem.min(Duration::from_millis(20)));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -254,10 +521,22 @@ fn windows_candidates(get_env: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf
     for var in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
         push(var, &["LocalSend", "localsend_app.exe"]);
     }
-    push("LOCALAPPDATA", &["Programs", "LocalSend", "localsend_app.exe"]);
-    push("SCOOP", &["apps", "localsend", "current", "localsend_app.exe"]);
-    push("USERPROFILE", &["scoop", "apps", "localsend", "current", "localsend_app.exe"]);
-    push("ProgramData", &["scoop", "apps", "localsend", "current", "localsend_app.exe"]);
+    push(
+        "LOCALAPPDATA",
+        &["Programs", "LocalSend", "localsend_app.exe"],
+    );
+    push(
+        "SCOOP",
+        &["apps", "localsend", "current", "localsend_app.exe"],
+    );
+    push(
+        "USERPROFILE",
+        &["scoop", "apps", "localsend", "current", "localsend_app.exe"],
+    );
+    push(
+        "ProgramData",
+        &["scoop", "apps", "localsend", "current", "localsend_app.exe"],
+    );
     out
 }
 
@@ -284,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_absolute_regular_files_and_rejects_invalid_inputs() {
+    fn validates_absolute_files_and_folders_and_rejects_invalid_inputs() {
         let dir = test_dir("validate");
         let file = dir.join("-secret.txt");
         let spaced = dir.join("file with spaces.txt");
@@ -293,12 +572,31 @@ mod tests {
         std::fs::write(&spaced, "hi").unwrap();
         std::fs::create_dir_all(&folder).unwrap();
 
-        assert!(validate_paths(&[]).unwrap_err().contains("Select at least one"));
-        assert!(validate_paths(&[PathBuf::new()]).unwrap_err().contains("empty path"));
-        assert!(validate_paths(&[PathBuf::from("-secret.txt")]).unwrap_err().contains("absolute"));
-        assert!(validate_paths(&[PathBuf::from("relative/file.txt")]).unwrap_err().contains("absolute"));
-        assert!(validate_paths(&[dir.join("missing.txt")]).unwrap_err().contains("no longer exists"));
-        assert!(validate_paths(&[folder]).unwrap_err().contains("not folders"));
+        assert!(
+            validate_paths(&[])
+                .unwrap_err()
+                .contains("Select at least one")
+        );
+        assert!(
+            validate_paths(&[PathBuf::new()])
+                .unwrap_err()
+                .contains("empty path")
+        );
+        assert!(
+            validate_paths(&[PathBuf::from("-secret.txt")])
+                .unwrap_err()
+                .contains("absolute")
+        );
+        assert!(
+            validate_paths(&[PathBuf::from("relative/file.txt")])
+                .unwrap_err()
+                .contains("absolute")
+        );
+        assert!(
+            validate_paths(&[dir.join("missing.txt")])
+                .unwrap_err()
+                .contains("no longer exists")
+        );
 
         #[cfg(target_os = "linux")]
         let nul_path = {
@@ -310,27 +608,38 @@ mod tests {
             use std::os::windows::ffi::OsStringExt;
             dir.join(OsString::from_wide(&[b'a' as u16, 0, b'b' as u16]))
         };
-        assert!(validate_paths(&[nul_path]).unwrap_err().to_ascii_lowercase().contains("nul"));
+        assert!(
+            validate_paths(&[nul_path])
+                .unwrap_err()
+                .to_ascii_lowercase()
+                .contains("nul")
+        );
 
         #[cfg(target_os = "linux")]
         assert!(
             validate_paths(&[PathBuf::from("/dev/null")])
                 .unwrap_err()
-                .contains("only accepts local files")
+                .contains("only accepts local files and folders")
         );
 
-        assert!(validate_paths(&[file, spaced]).is_ok());
+        assert!(validate_paths(&[file.clone(), spaced.clone()]).is_ok());
+        assert!(validate_paths(&[folder.clone()]).is_ok());
+        assert!(validate_paths(&[file, folder, spaced]).is_ok());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn build_command_passes_all_native_paths_in_one_call() {
+    fn build_command_passes_all_native_paths_including_folders_in_one_call() {
         let paths = vec![
             PathBuf::from("/tmp/first file.txt"),
+            PathBuf::from("/tmp/my folder"),
             PathBuf::from("/tmp/zażółć ' $() ;.txt"),
             PathBuf::from("/tmp/-leading-dash.txt"),
         ];
-        let cmd = build_command(&Install::Native(PathBuf::from("/usr/bin/localsend")), &paths);
+        let cmd = build_command(
+            &Install::Native(PathBuf::from("/usr/bin/localsend")),
+            &paths,
+        );
         assert_eq!(cmd.get_program(), "/usr/bin/localsend");
         let args: Vec<_> = cmd.get_args().map(PathBuf::from).collect();
         assert_eq!(args, paths);
@@ -338,12 +647,24 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn build_command_uses_flatpak_file_forwarding_markers() {
-        let paths = vec![
-            PathBuf::from("/home/user/Docs/a b.pdf"),
-            PathBuf::from("/home/user/Docs/-c.txt"),
-        ];
-        let cmd = build_command(&Install::Flatpak(PathBuf::from("/usr/bin/flatpak")), &paths);
+    fn build_command_uses_flatpak_file_forwarding_markers_and_guards_folders() {
+        let dir = test_dir("flatpak_guard");
+        let file = dir.join("a b.pdf");
+        let folder = dir.join("docs");
+        let folder_link = dir.join("docs_link");
+        std::fs::write(&file, "pdf").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(&folder, &folder_link).unwrap();
+
+        let paths = vec![file.clone(), dir.join("-c.txt")];
+        std::fs::write(&paths[1], "c").unwrap();
+        let flatpak = Install::Flatpak(PathBuf::from("/usr/bin/flatpak"));
+        let native = Install::Native(PathBuf::from("/usr/bin/localsend"));
+
+        let v_files = validate_paths(&paths).unwrap();
+        assert!(validate_for_install(&flatpak, &paths, &v_files).is_ok());
+
+        let cmd = build_command(&flatpak, &paths);
         assert_eq!(cmd.get_program(), "/usr/bin/flatpak");
         let args: Vec<std::ffi::OsString> = cmd.get_args().map(OsStr::to_os_string).collect();
         let expected: Vec<std::ffi::OsString> = vec![
@@ -356,6 +677,20 @@ mod tests {
             "@@".into(),
         ];
         assert_eq!(args, expected);
+
+        let mixed = vec![file.clone(), folder.clone()];
+        let v_mixed = validate_paths(&mixed).unwrap();
+        assert!(validate_for_install(&native, &mixed, &v_mixed).is_ok());
+        let err = validate_for_install(&flatpak, &mixed, &v_mixed).unwrap_err();
+        assert!(err.contains("Flatpak"), "unexpected error: {err}");
+        assert!(err.contains("docs"), "unexpected error: {err}");
+
+        let via_link = vec![folder_link];
+        let v_link = validate_paths(&via_link).unwrap();
+        let err = validate_for_install(&flatpak, &via_link, &v_link).unwrap_err();
+        assert!(err.contains("Flatpak"), "unexpected error: {err}");
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -382,12 +717,20 @@ mod tests {
         std::fs::write(&good, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let rel_path = std::env::join_paths([OsStr::new(""), OsStr::new("."), OsStr::new("./bin")]).unwrap();
+        let rel_path =
+            std::env::join_paths([OsStr::new(""), OsStr::new("."), OsStr::new("./bin")]).unwrap();
         assert_eq!(
-            find_executable(Some(&rel_path), &[PathBuf::from("./localsend")], LINUX_NAMES),
+            find_executable(
+                Some(&rel_path),
+                &[PathBuf::from("./localsend")],
+                LINUX_NAMES
+            ),
             None
         );
-        assert_eq!(find_executable(Some(bin.as_os_str()), &[], LINUX_NAMES), None);
+        assert_eq!(
+            find_executable(Some(bin.as_os_str()), &[], LINUX_NAMES),
+            None
+        );
         assert_eq!(
             find_executable(Some(bin.as_os_str()), &[good.clone()], LINUX_NAMES),
             Some(good)
@@ -397,46 +740,75 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn flatpak_info_check_respects_exit_status() {
+    fn flatpak_info_check_respects_exit_status_and_timeout() {
         use std::os::unix::fs::PermissionsExt;
         let dir = test_dir("flatpak_info");
         let ok_stub = dir.join("flatpak_ok");
         let fail_stub = dir.join("flatpak_fail");
+        let hang_stub = dir.join("flatpak_hang");
         std::fs::write(
             &ok_stub,
             format!("#!/bin/sh\ntest \"$1\" = info && test \"$2\" = {FLATPAK_APP_ID}\n"),
         )
         .unwrap();
         std::fs::write(&fail_stub, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&ok_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&fail_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&hang_stub, "#!/bin/sh\nexec sleep 5\n").unwrap();
+        for stub in [&ok_stub, &fail_stub, &hang_stub] {
+            std::fs::set_permissions(stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         assert!(flatpak_installed(&ok_stub));
         assert!(!flatpak_installed(&fail_stub));
+
+        let start = Instant::now();
+        assert!(!flatpak_installed_with_timeout(
+            &hang_stub,
+            Duration::from_millis(100)
+        ));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "flatpak info check did not time out promptly"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn spawns_stub_with_exact_argv() {
+    fn spawns_stub_with_exact_argv_and_reports_immediate_failures() {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::PermissionsExt;
         let dir = test_dir("spawn_stub");
         let stub = dir.join("stub_localsend");
+        let fail_stub = dir.join("fail_localsend");
+        let slow_stub = dir.join("slow_localsend");
         let out = dir.join("argv.bin");
         let done = dir.join("done");
         std::fs::write(
             &stub,
-            format!("#!/bin/sh\nprintf '%s\\0' \"$@\" > \"{}\"\n: > \"{}\"\n", out.display(), done.display()),
+            format!(
+                "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"{}\"\n: > \"{}\"\n",
+                out.display(),
+                done.display()
+            ),
         )
         .unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            &fail_stub,
+            "#!/bin/sh\necho 'portal permission denied' >&2\nexit 2\n",
+        )
+        .unwrap();
+        std::fs::write(&slow_stub, "#!/bin/sh\nsleep 0.3\n").unwrap();
+        for s in [&stub, &fail_stub, &slow_stub] {
+            std::fs::set_permissions(s, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         let f1 = dir.join("zażółć ' $() ; file.txt");
         let f2 = dir.join("-dash.txt");
+        let folder = dir.join("sub folder");
         std::fs::write(&f1, "1").unwrap();
         std::fs::write(&f2, "2").unwrap();
-        let paths = vec![f1.clone(), f2.clone()];
+        std::fs::create_dir(&folder).unwrap();
+        let paths = vec![f1.clone(), f2.clone(), folder.clone()];
         validate_paths(&paths).unwrap();
 
         let install = Install::Native(stub);
@@ -455,13 +827,41 @@ mod tests {
         if received.last() == Some(&[].as_slice()) {
             received.pop();
         }
-        assert_eq!(received, vec![f1.as_os_str().as_bytes(), f2.as_os_str().as_bytes()]);
+        assert_eq!(
+            received,
+            vec![
+                f1.as_os_str().as_bytes(),
+                f2.as_os_str().as_bytes(),
+                folder.as_os_str().as_bytes(),
+            ]
+        );
+
+        // Immediate non-zero exit reports exit code and stderr.
+        let fail_install = Install::Native(fail_stub);
+        let mut fail_cmd = build_command(&fail_install, &paths);
+        let err = spawn_detached(&mut fail_cmd, &fail_install).unwrap_err();
+        assert!(err.contains("exit code 2"), "unexpected error: {err}");
+        assert!(
+            err.contains("portal permission denied"),
+            "unexpected error: {err}"
+        );
+
+        // Long-running GUI process returns Ok after grace period without blocking on exit.
+        let slow_install = Install::Native(slow_stub);
+        let mut slow_cmd = build_command(&slow_install, &paths);
+        let start = Instant::now();
+        spawn_detached_with_grace(&mut slow_cmd, &slow_install, Duration::from_millis(60)).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "detached launch waited for long-running child"
+        );
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(windows)]
     #[test]
-    fn windows_discovery_checks_exe_only_ignores_relative_path_and_finds_standard_locations() {
+    fn windows_discovery_and_long_command_line_checks() {
         let dir = test_dir("win_discover");
         let bin = dir.join("bin");
         let pf = dir.join("Program Files");
@@ -474,9 +874,14 @@ mod tests {
         let exe = ls.join("localsend_app.exe");
         std::fs::write(&exe, b"stub").unwrap();
 
-        let rel_path = std::env::join_paths([OsStr::new(""), OsStr::new("."), OsStr::new("./bin")]).unwrap();
+        let rel_path =
+            std::env::join_paths([OsStr::new(""), OsStr::new("."), OsStr::new("./bin")]).unwrap();
         assert_eq!(
-            find_executable(Some(&rel_path), &[PathBuf::from("./localsend_app.exe")], WINDOWS_NAMES),
+            find_executable(
+                Some(&rel_path),
+                &[PathBuf::from("./localsend_app.exe")],
+                WINDOWS_NAMES
+            ),
             None
         );
 
@@ -486,7 +891,19 @@ mod tests {
             _ => None,
         });
         assert_eq!(candidates, vec![exe.clone()]);
-        assert_eq!(find_executable(Some(bin.as_os_str()), &candidates, WINDOWS_NAMES), Some(exe));
+        assert_eq!(
+            find_executable(Some(bin.as_os_str()), &candidates, WINDOWS_NAMES),
+            Some(exe.clone())
+        );
+
+        let install = Install::Native(exe);
+        let validated = ValidatedPaths::default();
+        let long_paths: Vec<PathBuf> = (0..400)
+            .map(|i| PathBuf::from(format!("C:\\folder\\{:090}.txt", i)))
+            .collect();
+        let err = validate_for_install(&install, &long_paths, &validated).unwrap_err();
+        assert!(err.contains("32,767"), "unexpected error: {err}");
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

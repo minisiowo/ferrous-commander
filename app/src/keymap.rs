@@ -178,7 +178,7 @@ pub enum Command {
     Open, OpenNewTab, FolderIn, FolderOut, Left, Right, ParentOrErase, Parent, Back, Forward,
     GoHome, EditPath, EditPathSelected, Search, Filter,
     SelectAll, Visual, VisualCopy, VisualCut, Copy, Cut, Paste, CopyPath, Rename, Duplicate,
-    Delete, DeleteForever, NewFile, NewFolder, Refresh, Terminal, Properties,
+    Delete, DeleteForever, NewFile, NewFolder, Refresh, Terminal, Properties, SendWithLocalSend,
     NewTab, CloseTab, ReopenTab, NextTab, PrevTab,
     NewPanel, ClosePanel, ToggleSplit, FocusLeft, FocusRight, FocusUp, FocusDown, NextPanel, PrevPanel, SaveLayout, NewGroup,
     Escape, ToggleHidden, TogglePreview, ToggleSidebar, Palette, PaletteCommands,
@@ -253,6 +253,7 @@ pub const COMMANDS: &[Info] = &[
     c(K::Refresh, "refresh", "Refresh", Files, &["f5"], &[], false),
     c(K::Terminal, "terminal", "Open in command shell", Files, &["f10"], &["leader f t"], false),
     c(K::Properties, "properties", "Properties", Files, PROPERTIES, &[], false),
+    c(K::SendWithLocalSend, "send_with_localsend", "Send with LocalSend", Files, &["ctrl+shift+s"], &["leader f s"], false),
 
     c(K::NewTab, "new_tab", "New tab", Tabs, &["ctrl+t"], &["leader b n"], false),
     c(K::CloseTab, "close_tab", "Close tab", Tabs, &["ctrl+w"], &["leader b d", "ctrl+w q", "ctrl+w c"], false),
@@ -574,6 +575,22 @@ impl Keymap {
                 .find(|b| !layers[..k].iter().any(|upper| upper.iter().any(|u| u.keys[0] == b.keys[0])))
                 .map(|b| keys_label(&b.keys))
         })
+    }
+
+    /// The first single-key shortcut that directly reaches `command` in `mode`.
+    pub fn single_label(&self, mode: Mode, command: Command) -> Option<String> {
+        let layers = self.layers(mode);
+        layers.iter().enumerate().find_map(|(k, layer)| {
+            layer.iter()
+                .filter(|b| b.keys.len() == 1 && b.target == Target::Command(command))
+                .find(|b| !layers[..k].iter().any(|upper| upper.iter().any(|u| u.keys[0] == b.keys[0])))
+                .map(|b| keys_label(&b.keys))
+        })
+    }
+
+    /// Whether `chord` directly runs `command` as a single-key shortcut in `mode`.
+    pub fn single_command(&self, mode: Mode, chord: Chord, command: Command) -> bool {
+        self.single(mode, chord) == Some(Target::Command(command))
     }
 
     fn group_name(&self, mode: Mode, prefix: &[Chord], key: Chord) -> Option<&'static str> {
@@ -1323,5 +1340,34 @@ mod tests {
         }
         let plain = run(vec![press(egui::Key::ArrowDown, egui::Modifiers::NONE), press(egui::Key::ArrowDown, egui::Modifiers::NONE)]);
         assert_eq!(plain.len(), 2, "navigation keeps its autorepeat");
+    }
+
+    #[test]
+    fn localsend_shortcut_defaults_rebind_and_does_not_repeat() {
+        let map = Keymap::default_for_tests();
+        assert_eq!(last(&map, Mode::Standard, "ctrl+shift+s"), run(Command::SendWithLocalSend));
+        assert_eq!(last(&map, Mode::Normal, "ctrl+b f s"), run(Command::SendWithLocalSend));
+        assert_eq!(last(&map, Mode::Normal, "ctrl+shift+s"), run(Command::SendWithLocalSend));
+        assert_eq!(map.label(Mode::Standard, Command::SendWithLocalSend).as_deref(), Some("Ctrl+Shift+S"));
+        assert_eq!(map.label(Mode::Normal, Command::SendWithLocalSend).as_deref(), Some("Ctrl+B f s"));
+        assert_eq!(map.single_label(Mode::Normal, Command::SendWithLocalSend).as_deref(), Some("Ctrl+Shift+S"));
+        assert!(map.single_command(Mode::Standard, keys("ctrl+shift+s")[0], Command::SendWithLocalSend));
+        assert_eq!(
+            Matcher::default().feed(&map, Mode::Standard, keys("ctrl+shift+s")[0], true),
+            Outcome::Waiting,
+            "holding the LocalSend shortcut must not repeat"
+        );
+
+        let mut settings = KeymapSettings::default();
+        settings.set_keys(Layer::Standard, Command::SendWithLocalSend.info(), &[keys("alt+l")]);
+        let rebound = Keymap::new(&settings);
+        assert_eq!(last(&rebound, Mode::Standard, "ctrl+shift+s"), Outcome::Unbound);
+        assert_eq!(last(&rebound, Mode::Standard, "alt+l"), run(Command::SendWithLocalSend));
+        assert_eq!(rebound.single_label(Mode::Normal, Command::SendWithLocalSend).as_deref(), Some("Alt+L"));
+
+        settings.set_keys(Layer::Standard, Command::SendWithLocalSend.info(), &[]);
+        let unbound = Keymap::new(&settings);
+        assert_eq!(unbound.single_label(Mode::Normal, Command::SendWithLocalSend), None);
+        assert_eq!(unbound.label(Mode::Standard, Command::SendWithLocalSend), None);
     }
 }

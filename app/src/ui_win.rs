@@ -634,16 +634,21 @@ impl App {
         let Some(mut chooser) = self.localsend_chooser.take() else { return };
         chooser.poll(ctx, &self.wake);
         let pal = self.pal;
-        let summary = chooser.file_summary();
+        let summary = chooser.item_summary();
         let ext = (chooser.paths.len() == 1)
             .then(|| chooser.paths[0].extension().map(|e| e.to_string_lossy().into_owned()))
             .flatten()
             .unwrap_or_default();
         let icon = if chooser.paths.len() == 1 {
-            Icon::Entry(fsx::Kind::from_ext(&ext), &ext)
+            if chooser.paths[0].is_dir() {
+                Icon::Folder(fsx::Kind::Folder.color())
+            } else {
+                Icon::Entry(fsx::Kind::from_ext(&ext), &ext)
+            }
         } else {
             Icon::Glyph("⬆", Some(pal.accent))
         };
+        let keys_enabled = !self.localsend_modal_blocked();
         let mut send_to: Option<crate::localsend::Device> = None;
         let mut refresh = false;
         let mut cancel = false;
@@ -652,22 +657,27 @@ impl App {
             .fixed_width(440.0)
             .window(|w| w.id(egui::Id::unique("localsend_device_chooser")).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)))
             .show(ctx, |ui| {
-                let (down, up, enter, esc) = ui.input(|i| {
-                    (
-                        i.key_pressed(Key::ArrowDown),
-                        i.key_pressed(Key::ArrowUp),
-                        i.key_pressed(Key::Enter),
-                        i.key_pressed(Key::Escape),
-                    )
-                });
+                let (down, up, enter, esc) = if keys_enabled {
+                    ui.input(|i| {
+                        (
+                            i.key_pressed(Key::ArrowDown),
+                            i.key_pressed(Key::ArrowUp),
+                            i.key_pressed(Key::Enter),
+                            i.key_pressed(Key::Escape),
+                        )
+                    })
+                } else {
+                    (false, false, false, false)
+                };
                 if down { chooser.move_selection(1); }
                 if up { chooser.move_selection(-1); }
                 if esc { cancel = true; }
+                let scanning = chooser.is_scanning();
                 chrome::body(ui, |ui| {
                     let intro = if chooser.paths.len() == 1 {
                         format!("Sending {}", fsx::display_name(&chooser.paths[0]))
                     } else {
-                        format!("Sending {} files", chooser.paths.len())
+                        format!("Sending {} items", chooser.paths.len())
                     };
                     let intro_resp = ui.label(RichText::new(intro).color(pal.text).strong());
                     if chooser.paths.len() > 1 {
@@ -683,7 +693,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Nearby devices").color(pal.text_weak).small());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if chooser.refreshing {
+                            if scanning {
                                 ui.label(RichText::new("Searching…").color(pal.text_weak).small());
                                 ui.add(egui::Spinner::new().size(12.0));
                             } else if !chooser.devices.is_empty() {
@@ -704,6 +714,7 @@ impl App {
                     ui.separator();
                     ui.add_space(4.0);
                     egui::ScrollArea::vertical()
+                        .id_salt("localsend_devices")
                         .auto_shrink([false, true])
                         .min_scrolled_height(120.0)
                         .max_height(260.0)
@@ -711,7 +722,7 @@ impl App {
                             if chooser.devices.is_empty() {
                                 ui.add_space(28.0);
                                 ui.vertical_centered(|ui| {
-                                    if chooser.refreshing {
+                                    if scanning {
                                         ui.label(RichText::new("Searching for nearby LocalSend devices…").color(pal.text_weak));
                                     } else {
                                         ui.label(RichText::new("No nearby LocalSend devices found.").color(pal.text));
@@ -725,10 +736,16 @@ impl App {
                                 });
                                 ui.add_space(28.0);
                             } else {
+                                let scroll_to_selected = chooser.scroll_to_selected;
+                                let mut scrolled = false;
                                 for device in &chooser.devices {
                                     let is_selected = chooser.selected.as_deref() == Some(device.fingerprint.as_str());
                                     let desired = vec2(ui.available_width(), 44.0);
                                     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+                                    if is_selected && scroll_to_selected {
+                                        ui.scroll_to_rect_animation(rect, None, egui::style::ScrollAnimation::none());
+                                        scrolled = true;
+                                    }
                                     if resp.clicked() {
                                         chooser.selected = Some(device.fingerprint.clone());
                                     }
@@ -750,16 +767,23 @@ impl App {
                                     };
                                     ui.painter().rect(rect, pal.corner(), fill, stroke, egui::StrokeKind::Inside);
                                     let text_left = rect.min.x + 10.0;
-                                    let alias_text = if device.alias.trim().is_empty() {
-                                        "Unknown device"
-                                    } else {
-                                        device.alias.as_str()
-                                    };
+                                    let alias_text = crate::app::device_display_name(device);
+                                    let kind_label = crate::app::device_kind_label(&device.kind);
+                                    let detail_text = crate::app::device_detail_line(device);
                                     let alias_font = egui::FontId::proportional(13.0);
-                                    let addr_font = egui::FontId::proportional(11.0);
-                                    let room = (rect.width() - 20.0).max(40.0);
-                                    let alias_shown = crate::ui::fit_text(ui.painter(), alias_text, &alias_font, room);
-                                    let addr_shown = crate::ui::fit_text(ui.painter(), &device.address, &addr_font, room);
+                                    let meta_font = egui::FontId::proportional(11.0);
+                                    let total_room = (rect.width() - 20.0).max(40.0);
+                                    let kind_width = if let Some(kind) = kind_label {
+                                        let galley = ui.painter().layout_no_wrap(kind, meta_font.clone(), pal.text_weak);
+                                        let width = galley.size().x;
+                                        let y = rect.min.y + 15.0 - galley.size().y * 0.5;
+                                        ui.painter().galley(pos2(rect.max.x - 10.0 - width, y), galley, pal.text_weak);
+                                        width + 10.0
+                                    } else {
+                                        0.0
+                                    };
+                                    let alias_room = (total_room - kind_width).max(40.0);
+                                    let alias_shown = crate::ui::fit_text(ui.painter(), alias_text, &alias_font, alias_room);
                                     ui.painter().text(
                                         pos2(text_left, rect.min.y + 15.0),
                                         Align2::LEFT_CENTER,
@@ -767,46 +791,66 @@ impl App {
                                         alias_font,
                                         pal.text,
                                     );
-                                    ui.painter().text(
-                                        pos2(text_left, rect.min.y + 31.0),
-                                        Align2::LEFT_CENTER,
-                                        addr_shown,
-                                        addr_font,
-                                        pal.text_weak,
-                                    );
+                                    if !detail_text.is_empty() {
+                                        let detail_shown = crate::ui::fit_text(ui.painter(), &detail_text, &meta_font, total_room);
+                                        ui.painter().text(
+                                            pos2(text_left, rect.min.y + 31.0),
+                                            Align2::LEFT_CENTER,
+                                            detail_shown,
+                                            meta_font,
+                                            pal.text_weak,
+                                        );
+                                    }
                                     ui.add_space(2.0);
+                                }
+                                if scrolled {
+                                    chooser.scroll_to_selected = false;
                                 }
                             }
                         });
                 });
                 let can_send = chooser.selected_device().is_some();
-                if enter && !cancel && can_send && send_to.is_none() {
-                    send_to = chooser.selected_device().cloned();
-                }
+                let mut cancel_focused = false;
+                let mut refresh_focused = false;
                 chrome::footer(ui, pal, |ui| {
-                    let send_btn = egui::Button::new("Send");
-                    if ui.add_enabled(can_send, send_btn).on_hover_text("Enter").clicked() {
+                    let send_resp = ui.add_enabled(can_send, egui::Button::new("Send")).on_hover_text("Enter");
+                    if send_resp.clicked() {
                         send_to = chooser.selected_device().cloned();
                     }
-                    if ui.button("Cancel").on_hover_text("Esc").clicked() {
+                    let cancel_resp = ui.button("Cancel").on_hover_text("Esc");
+                    cancel_focused = cancel_resp.has_focus();
+                    if cancel_resp.clicked() {
                         cancel = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let busy = chooser.task.is_some();
-                        if ui
-                            .add_enabled(!busy, egui::Button::new("⟳ Refresh"))
-                            .on_hover_text("Scan for nearby LocalSend devices")
-                            .clicked()
-                        {
+                        let refresh_resp = ui
+                            .add_enabled(!scanning, egui::Button::new("⟳ Refresh"))
+                            .on_hover_text("Scan for nearby LocalSend devices");
+                        refresh_focused = refresh_resp.has_focus();
+                        if refresh_resp.clicked() {
                             refresh = true;
+                        }
+                        #[cfg(test)]
+                        {
+                            chooser.footer_ids = Some((cancel_resp.id, refresh_resp.id));
                         }
                     });
                 });
+                if enter
+                    && !cancel
+                    && !refresh
+                    && !cancel_focused
+                    && !refresh_focused
+                    && can_send
+                    && send_to.is_none()
+                {
+                    send_to = chooser.selected_device().cloned();
+                }
             });
-        if let Some(device) = send_to.filter(|_| !cancel && !closed) {
+        if let Some(device) = send_to.filter(|_| !cancel && !closed && !refresh) {
             self.send_with_localsend_device(chooser.paths, device);
         } else if !closed && !cancel {
-            if refresh && chooser.task.is_none() {
+            if refresh && !chooser.is_scanning() {
                 chooser.start_refresh(&self.wake);
             }
             if chooser.task.is_some() {
@@ -1058,7 +1102,7 @@ impl App {
 
     pub fn overlays(&mut self, ctx: &egui::Context) {
         let pal = self.pal;
-        if self.toasts.is_empty() && self.jobs.is_empty() {
+        if self.toasts.is_empty() && self.jobs.is_empty() && self.localsend_transfers.is_empty() {
             return;
         }
         let area = egui::Area::new(egui::Id::unique("toasts"))
@@ -1083,6 +1127,57 @@ impl App {
                     ui.add(egui::ProgressBar::new(f).desired_height(4.0).fill(pal.accent));
                 });
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            let mebibytes = self.st.mebibytes;
+            for transfer in &mut self.localsend_transfers {
+                ui.push_id(("localsend_transfer", transfer.uid), |ui| {
+                    frame().inner_margin(Margin::same(10)).show(ui, |ui| {
+                        let can_cancel = transfer.can_cancel();
+                        let cancelling = transfer.is_cancelling();
+                        let detail = transfer.status_detail(mebibytes);
+                        let summary = transfer.item_summary();
+                        let frac = transfer.progress_fraction();
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let btn_label = if cancelling { "Cancelling…" } else { "Cancel" };
+                                if ui
+                                    .add_enabled(can_cancel, egui::Button::new(btn_label).small())
+                                    .clicked()
+                                {
+                                    transfer.request_cancel(&self.wake);
+                                }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("LocalSend → {}", transfer.target))
+                                                .color(pal.text)
+                                                .strong(),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            if frac.is_none() {
+                                ui.add(egui::Spinner::new().size(11.0));
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{summary} · {detail}"))
+                                        .color(pal.text_weak)
+                                        .size(11.0),
+                                )
+                                .truncate(),
+                            );
+                        });
+                        ui.add(
+                            egui::ProgressBar::new(frac.unwrap_or(0.0))
+                                .desired_height(4.0)
+                                .fill(pal.accent),
+                        );
+                    });
+                });
             }
             for t in &self.toasts {
                 let bar = match t.kind {

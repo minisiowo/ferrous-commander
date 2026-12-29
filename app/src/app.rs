@@ -47,24 +47,31 @@ pub fn is_computer(p: &Path) -> bool {
     p.as_os_str().is_empty()
 }
 
-/// Whether a path points to a local file location rather than a virtual folder
-/// ("This PC") or a known remote/virtual mount (UNC share on Windows, GVfs on Linux).
-/// Performs path checks only, without touching the filesystem.
-pub(crate) fn is_local_file_path(path: &Path) -> bool {
+fn is_local_path_with_gvfs(
+    path: &Path,
+    #[cfg(target_os = "linux")] gvfs_root: Option<&Path>,
+) -> bool {
+    use std::path::Component;
     if is_computer(path) || !path.is_absolute() || path.parent().is_none() {
         return false;
     }
+    if path
+        .components()
+        .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return false;
+    }
     #[cfg(target_os = "linux")]
-    if crate::gvfs::is_gvfs_path(path) {
+    if gvfs_root.is_some_and(|root| path.starts_with(root)) {
         return false;
     }
     #[cfg(windows)]
     {
-        use std::path::{Component, Prefix};
-        if matches!(
+        use std::path::Prefix;
+        if !matches!(
             path.components().next(),
             Some(Component::Prefix(prefix))
-                if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+                if matches!(prefix.kind(), Prefix::Disk(..) | Prefix::VerbatimDisk(..))
         ) {
             return false;
         }
@@ -72,19 +79,59 @@ pub(crate) fn is_local_file_path(path: &Path) -> bool {
     true
 }
 
-/// Local file paths eligible for LocalSend, preserving the order given.
-/// Returns `None` when empty or when any item is a folder or not a local path.
+/// Whether a path points to a local file or folder location rather than a virtual root
+/// ("This PC"), a filesystem root, or a known remote/virtual mount (UNC/device on Windows,
+/// GVfs on Linux). Performs path checks only, without touching the filesystem.
+pub(crate) fn is_local_file_path(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let gvfs_root = crate::gvfs::root();
+        is_local_path_with_gvfs(path, gvfs_root.as_deref())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        is_local_path_with_gvfs(path)
+    }
+}
+
+/// Whether every path in `items` is eligible for LocalSend without cloning.
+/// Returns `false` when empty or when any item is not a local path.
+pub(crate) fn all_localsend_paths<'a>(items: impl IntoIterator<Item = &'a Path>) -> bool {
+    #[cfg(target_os = "linux")]
+    let gvfs_root = crate::gvfs::root();
+    let mut any = false;
+    for path in items {
+        #[cfg(target_os = "linux")]
+        let ok = is_local_path_with_gvfs(path, gvfs_root.as_deref());
+        #[cfg(not(target_os = "linux"))]
+        let ok = is_local_path_with_gvfs(path);
+        if !ok {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// Local file and folder paths eligible for LocalSend, preserving the order given.
+/// Returns `None` when empty or when any item is not a local path.
 pub(crate) fn localsend_selection<'a>(
-    items: impl IntoIterator<Item = (&'a Path, bool)>,
+    items: impl IntoIterator<Item = &'a Path>,
 ) -> Option<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    for (path, is_dir) in items {
-        if is_dir || !is_local_file_path(path) {
+    #[cfg(target_os = "linux")]
+    let gvfs_root = crate::gvfs::root();
+    let mut paths = Vec::new();
+    for path in items {
+        #[cfg(target_os = "linux")]
+        let ok = is_local_path_with_gvfs(path, gvfs_root.as_deref());
+        #[cfg(not(target_os = "linux"))]
+        let ok = is_local_path_with_gvfs(path);
+        if !ok {
             return None;
         }
-        files.push(path.to_path_buf());
+        paths.push(path.to_path_buf());
     }
-    (!files.is_empty()).then_some(files)
+    (!paths.is_empty()).then_some(paths)
 }
 
 /// Label for the LocalSend context menu action.
@@ -92,157 +139,22 @@ pub(crate) fn localsend_menu_label(count: usize) -> String {
     if count == 1 {
         "Send with LocalSend".into()
     } else {
-        format!("Send {count} files with LocalSend")
+        format!("Send {count} items with LocalSend")
     }
 }
 
-/// Delay between follow-up queries after an Omarchy LocalSend refresh.
-pub(crate) const LOCALSEND_REQUERY_DELAY: Duration = Duration::from_millis(800);
-/// Number of follow-up queries after a refresh because discovery is async.
-pub(crate) const LOCALSEND_REQUERIES: u8 = 2;
-
-/// Outcome of the initial worker lookup when the user triggers LocalSend.
-pub(crate) enum LocalSendLookup {
-    /// Omarchy daemon wasn't active (`Ok(None)`), so standard GUI launch ran.
-    Standard(Result<(), String>),
-    /// Omarchy daemon is active (`Ok(Some(devices))`), show the chooser.
-    Devices(Vec<crate::localsend::Device>),
-    /// Omarchy RPC failed; report without falling back to the GUI.
-    Error(String),
-}
-
-/// State for the native Omarchy LocalSend device chooser dialog.
-pub(crate) struct LocalSendChooser {
-    pub(crate) paths: Vec<PathBuf>,
-    pub(crate) devices: Vec<crate::localsend::Device>,
-    pub(crate) refreshing: bool,
-    pub(crate) error: Option<String>,
-    pub(crate) selected: Option<String>,
-    pub(crate) task: Option<Task<Result<Option<Vec<crate::localsend::Device>>, String>>>,
-    pub(crate) requery_at: Option<Instant>,
-    pub(crate) requeries_left: u8,
-}
-
-impl LocalSendChooser {
-    pub(crate) fn new(paths: Vec<PathBuf>, devices: Vec<crate::localsend::Device>) -> Self {
-        Self {
-            paths,
-            devices,
-            refreshing: false,
-            error: None,
-            selected: None,
-            task: None,
-            requery_at: None,
-            requeries_left: 0,
-        }
-    }
-
-    pub(crate) fn file_summary(&self) -> String {
-        if self.paths.len() == 1 {
-            fsx::display_name(&self.paths[0])
-        } else {
-            format!("{} files", self.paths.len())
-        }
-    }
-
-    pub(crate) fn selected_device(&self) -> Option<&crate::localsend::Device> {
-        let fp = self.selected.as_deref()?;
-        self.devices.iter().find(|d| d.fingerprint == fp)
-    }
-
-    pub(crate) fn move_selection(&mut self, delta: isize) {
-        if self.devices.is_empty() {
-            self.selected = None;
-            return;
-        }
-        let next = match self
-            .selected
-            .as_deref()
-            .and_then(|fp| self.devices.iter().position(|d| d.fingerprint == fp))
-        {
-            Some(i) => (i as isize + delta).clamp(0, self.devices.len() as isize - 1) as usize,
-            None if delta < 0 => self.devices.len() - 1,
-            None => 0,
-        };
-        self.selected = Some(self.devices[next].fingerprint.clone());
-    }
-
-    pub(crate) fn start_refresh(&mut self, wake: &Wake) {
-        self.error = None;
-        self.requery_at = None;
-        self.requeries_left = LOCALSEND_REQUERIES;
-        self.refreshing = true;
-        self.task = Some(Task::spawn(wake, || crate::localsend::omarchy_devices(true)));
-    }
-
-    pub(crate) fn apply_refresh(
-        &mut self,
-        result: Result<Option<Vec<crate::localsend::Device>>, String>,
-    ) {
-        match result {
-            Ok(Some(devices)) => {
-                self.devices = devices;
-                self.error = None;
-                if let Some(fp) = &self.selected
-                    && !self.devices.iter().any(|d| d.fingerprint == *fp)
-                {
-                    self.selected = None;
-                }
-                if self.requeries_left > 0 {
-                    self.requeries_left -= 1;
-                    self.requery_at = Some(Instant::now() + LOCALSEND_REQUERY_DELAY);
-                    self.refreshing = true;
-                } else {
-                    self.requery_at = None;
-                    self.refreshing = false;
-                }
-            }
-            Ok(None) => {
-                self.apply_refresh_error("Omarchy LocalSend daemon is no longer running.".into());
-            }
-            Err(err) => {
-                let message = if err.trim().is_empty() {
-                    "Couldn't refresh nearby devices.".into()
-                } else {
-                    err
-                };
-                self.apply_refresh_error(message);
-            }
-        }
-    }
-
-    fn apply_refresh_error(&mut self, message: String) {
-        self.error = Some(message);
-        self.requery_at = None;
-        self.requeries_left = 0;
-        self.refreshing = false;
-    }
-
-    pub(crate) fn poll(&mut self, ctx: &egui::Context, wake: &Wake) {
-        if let Some(task) = self.task.take() {
-            match task.poll() {
-                Polled::Running => {
-                    self.task = Some(task);
-                    return;
-                }
-                Polled::Done(result) => self.apply_refresh(result),
-                Polled::Lost => {
-                    self.apply_refresh_error("Device refresh stopped unexpectedly.".into());
-                }
-            }
-        }
-        if let Some(at) = self.requery_at {
-            let now = Instant::now();
-            if now >= at {
-                self.requery_at = None;
-                self.refreshing = true;
-                self.task = Some(Task::spawn(wake, || crate::localsend::omarchy_devices(false)));
-            } else {
-                ctx.request_repaint_after(at.saturating_duration_since(now));
-            }
-        }
-    }
-}
+#[path = "localsend_state.rs"]
+mod localsend_state;
+pub(crate) use localsend_state::{
+    LocalSendBackend, LocalSendChooser, LocalSendLookup, LocalSendTransfer, RealLocalSend,
+    TransferPoll, device_detail_line, device_display_name, device_kind_label,
+    item_summary as localsend_item_summary, run_lookup as run_localsend_lookup,
+};
+#[cfg(test)]
+pub(crate) use localsend_state::{
+    LOCALSEND_MAX_CANCELLING_POLLS, LOCALSEND_MAX_REQUERIES, LOCALSEND_MAX_STALL_POLLS,
+    LOCALSEND_TRANSFER_MAX_ERRORS, TransferPhase,
+};
 
 #[derive(Clone, Debug)]
 pub struct DriveInfo {
@@ -627,10 +539,11 @@ pub struct App {
     pub jobs: Vec<Job>,
     pub toasts: Vec<Toast>,
     open_with_pending: Vec<(PathBuf, Task<Result<(), String>>)>,
-    pub(crate) localsend_pending: Vec<(Vec<PathBuf>, Task<Result<(), String>>)>,
-    pub(crate) localsend_lookup_pending: Vec<(Vec<PathBuf>, Task<LocalSendLookup>)>,
-    pub(crate) localsend_send_pending: Vec<((Vec<PathBuf>, String), Task<Result<(), String>>)>,
+    pub(crate) localsend_backend: std::sync::Arc<dyn LocalSendBackend>,
+    pub(crate) localsend_lookup_pending: Option<(Vec<PathBuf>, Task<LocalSendLookup>)>,
+    pub(crate) localsend_transfers: Vec<LocalSendTransfer>,
     pub(crate) localsend_chooser: Option<LocalSendChooser>,
+    localsend_next_uid: u64,
     /// The names below home, for the quick palette.
     pub index: crate::index::Service,
     /// Drives being ejected: mount point and name, and the eventual outcome.
@@ -829,10 +742,11 @@ impl App {
             jobs: Vec::new(),
             toasts: Vec::new(),
             open_with_pending: Vec::new(),
-            localsend_pending: Vec::new(),
-            localsend_lookup_pending: Vec::new(),
-            localsend_send_pending: Vec::new(),
+            localsend_backend: std::sync::Arc::new(RealLocalSend),
+            localsend_lookup_pending: None,
+            localsend_transfers: Vec::new(),
             localsend_chooser: None,
+            localsend_next_uid: 1,
             // Tests index only the folders they name, never the real home.
             index: if cfg!(test) { crate::index::Service::new(None, None) } else { crate::index::Service::for_home() },
             ejecting: Vec::new(),
@@ -1097,25 +1011,7 @@ impl App {
         for (path, result) in take_finished(&mut self.open_with_pending) {
             self.report_opened(&path, result.unwrap_or_else(|| Err("Application handler stopped unexpectedly".into())));
         }
-        for (paths, result) in take_finished(&mut self.localsend_pending) {
-            self.report_localsend(&paths, result.unwrap_or_else(|| Err("LocalSend stopped unexpectedly".into())));
-        }
-        for (paths, result) in take_finished(&mut self.localsend_lookup_pending) {
-            match result.unwrap_or(LocalSendLookup::Error("LocalSend stopped unexpectedly".into())) {
-                LocalSendLookup::Standard(res) => self.report_localsend(&paths, res),
-                LocalSendLookup::Devices(devices) => {
-                    self.localsend_chooser = Some(LocalSendChooser::new(paths, devices));
-                }
-                LocalSendLookup::Error(err) => self.report_localsend(&paths, Err(err)),
-            }
-        }
-        for ((paths, alias), result) in take_finished(&mut self.localsend_send_pending) {
-            self.report_localsend_request(
-                &paths,
-                &alias,
-                result.unwrap_or_else(|| Err("LocalSend stopped unexpectedly".into())),
-            );
-        }
+        self.poll_localsend(ctx);
         while let Some(result) = self.folders.receive() {
             // A watcher result may predate a change of the folder's sorting.
             let stale = result.polled && result.listing.as_ref().is_some_and(|l| l.sorting != self.sorting_for(&result.path));
@@ -1942,21 +1838,94 @@ impl App {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_localsend_backend(
+        &mut self,
+        backend: std::sync::Arc<dyn LocalSendBackend>,
+    ) {
+        self.localsend_backend = backend;
+    }
+
+    pub(crate) fn localsend_modal_blocked(&self) -> bool {
+        #[cfg(not(windows))]
+        if self.app_chooser.is_some() {
+            return true;
+        }
+        self.dialog.is_some() || !self.notices.is_empty()
+    }
+
+    fn focus_root_viewport(&self, ctx: Option<&egui::Context>) {
+        if let Some(ctx) = ctx.or_else(|| self.wake.ctx()) {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+        }
+    }
+
+    fn poll_localsend(&mut self, ctx: &egui::Context) {
+        if let Some((paths, task)) = self.localsend_lookup_pending.take() {
+            match task.poll() {
+                Polled::Running => {
+                    self.localsend_lookup_pending = Some((paths, task));
+                }
+                Polled::Lost => {
+                    self.report_localsend(&paths, Err("LocalSend stopped unexpectedly".into()));
+                }
+                Polled::Done(outcome) => match outcome {
+                    LocalSendLookup::Standard(res) => self.report_localsend(&paths, res),
+                    LocalSendLookup::Discovery(discovery) => {
+                        if self.localsend_chooser.is_none() && !self.localsend_modal_blocked() {
+                            self.localsend_chooser = Some(LocalSendChooser::with_backend(
+                                paths,
+                                discovery,
+                                std::sync::Arc::clone(&self.localsend_backend),
+                            ));
+                            self.focus_root_viewport(Some(ctx));
+                        }
+                    }
+                    LocalSendLookup::Error(err) => self.report_localsend(&paths, Err(err)),
+                },
+            }
+        }
+
+        let mut i = 0;
+        let mut toasts = Vec::new();
+        while i < self.localsend_transfers.len() {
+            match self.localsend_transfers[i].poll(ctx, &self.wake) {
+                TransferPoll::Active(note) => {
+                    if let Some(outcome) = note {
+                        toasts.push(outcome);
+                    }
+                    i += 1;
+                }
+                TransferPoll::Finished(outcome) => {
+                    self.localsend_transfers.remove(i);
+                    toasts.push(outcome);
+                }
+            }
+        }
+        for outcome in toasts {
+            self.toast(outcome.kind, outcome.message);
+        }
+    }
+
     pub(crate) fn send_with_localsend(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             self.toast(
                 ToastKind::Error,
-                "Couldn't send with LocalSend: Select at least one local file",
+                "Couldn't send with LocalSend: Select at least one local item",
             );
             return;
         }
+        if self.localsend_lookup_pending.is_some() || self.localsend_modal_blocked() {
+            return;
+        }
+        if self.localsend_chooser.is_some() {
+            self.focus_root_viewport(None);
+            return;
+        }
         let sent = paths.clone();
-        let task = Task::spawn(&self.wake, move || match crate::localsend::omarchy_devices(false) {
-            Ok(None) => LocalSendLookup::Standard(crate::localsend::send(&paths)),
-            Ok(Some(devices)) => LocalSendLookup::Devices(devices),
-            Err(err) => LocalSendLookup::Error(err),
-        });
-        self.localsend_lookup_pending.push((sent, task));
+        let backend = std::sync::Arc::clone(&self.localsend_backend);
+        let task = Task::spawn(&self.wake, move || run_localsend_lookup(&*backend, &paths));
+        self.localsend_lookup_pending = Some((sent, task));
     }
 
     pub(crate) fn send_with_localsend_device(
@@ -1967,81 +1936,37 @@ impl App {
         if paths.is_empty() {
             self.toast(
                 ToastKind::Error,
-                "Couldn't send with LocalSend: Select at least one local file",
+                "Couldn't send with LocalSend: Select at least one local item",
             );
             return;
         }
-        let sent = paths.clone();
-        let alias = if device.alias.trim().is_empty() {
-            device.address.clone()
-        } else {
-            device.alias
-        };
-        let fingerprint = device.fingerprint;
-        let task = Task::spawn(&self.wake, move || {
-            crate::localsend::omarchy_send(&paths, &fingerprint)
-        });
-        self.localsend_send_pending.push(((sent, alias), task));
-    }
-
-    pub(crate) fn report_localsend_request(
-        &mut self,
-        paths: &[PathBuf],
-        device_label: &str,
-        result: Result<(), String>,
-    ) {
-        let target = if device_label.trim().is_empty() {
-            "the selected device"
-        } else {
-            device_label.trim()
-        };
-        match result {
-            Ok(()) => {
-                let message = if paths.len() == 1 {
-                    format!(
-                        "Send request started for {} to {target}",
-                        fsx::display_name(&paths[0])
-                    )
-                } else {
-                    format!(
-                        "Send request started for {} files to {target}",
-                        paths.len()
-                    )
-                };
-                self.toast(ToastKind::Info, message);
-            }
-            Err(e) => {
-                let message = if e.is_empty() {
-                    format!("Couldn't start LocalSend request to {target}")
-                } else {
-                    format!("Couldn't start LocalSend request to {target}: {e}")
-                };
-                self.toast(ToastKind::Error, message);
-            }
-        }
+        let uid = self.localsend_next_uid;
+        self.localsend_next_uid = self.localsend_next_uid.wrapping_add(1).max(1);
+        let transfer = LocalSendTransfer::start(
+            uid,
+            paths,
+            device,
+            &self.wake,
+            std::sync::Arc::clone(&self.localsend_backend),
+        );
+        self.localsend_transfers.push(transfer);
     }
 
     pub(crate) fn report_localsend(&mut self, paths: &[PathBuf], result: Result<(), String>) {
         match result {
             Ok(()) => {
-                let message = if paths.len() == 1 {
-                    format!(
-                        "Opened {} in LocalSend. Choose a device to send",
-                        fsx::display_name(&paths[0])
-                    )
-                } else {
-                    format!(
-                        "Opened {} files in LocalSend. Choose a device to send",
-                        paths.len()
-                    )
-                };
+                let message = format!(
+                    "Opened {} in LocalSend. Choose a device to send",
+                    localsend_item_summary(paths)
+                );
                 self.toast(ToastKind::Info, message);
             }
             Err(e) => {
-                let message = if e.is_empty() {
+                let trimmed = e.trim();
+                let message = if trimmed.is_empty() {
                     "Couldn't send with LocalSend".into()
                 } else {
-                    format!("Couldn't send with LocalSend: {e}")
+                    format!("Couldn't send with LocalSend: {trimmed}")
                 };
                 self.toast(ToastKind::Error, message);
             }
