@@ -73,6 +73,19 @@ writing manual and use the user's instructions to choose what to include.
 Full packaging builds: `sh packaging/build-linux.sh` on Linux and
 `powershell -File packaging\build-windows.ps1` on Windows.
 
-On Linux, always launch the app for the user after a successful build, detached
-so it keeps running: `setsid -f ./dist/ferrous-commander/ferrous-commander`
-from `app/`. Confirm it is running before reporting the build as done.
+Immediately after every successful local app build for the current OS, install
+the freshly built executable for the current user unless the user asks to skip
+installation. Tests and `cargo check` do not trigger installation.
+
+For packaged builds, run the matching command from `app/`.
+
+- Linux — `./dist/ferrous-commander/install.sh`
+- Windows — `Start-Process -FilePath .\dist\FerrousCommander-windows-x64\ferrous-commander.exe -ArgumentList '--install' -Wait -PassThru` and check the returned process's exit code.
+
+For other builds, run the actual build output with `--install`. Verify that the
+installed executable matches the build. Briefly tell the user which OS the app
+was installed on. If installation fails, report the failure clearly.
+
+On Linux, launch the installed app with `setsid -f "$HOME/.local/bin/ferrous-commander"`
+and confirm it is running. If installation was skipped, launch the fresh build
+directly unless the user also asked to skip launching it.
